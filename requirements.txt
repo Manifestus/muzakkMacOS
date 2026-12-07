@@ -1,0 +1,6 @@
+miniaudio>=1.59
+mutagen>=1.47
+numpy>=1.24
+sounddevice>=0.4.6
+yt-dlp[default]>=2025.11.12
+pillow
