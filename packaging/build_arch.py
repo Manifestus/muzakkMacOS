@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Build an Arch Linux package (muzakk-player-<ver>-1-x86_64.pkg.tar.zst) on any OS.
 
-    python packaging/build_arch.py [--testing [--test-version 3.6]]
+    python packaging/build_arch.py [--testing [--test-version 3.7]]
 
---testing builds the private 3.6 variant (YouTube downloads + Muzakk Files on) by
+--testing builds the private 3.7 variant (YouTube downloads + Muzakk Files on) by
 bundling the DOWNLOADS_ENABLED marker next to muzak.py. Never distribute it.
 
 Install on Arch with:  sudo pacman -U muzakk-player-*.pkg.tar.zst
@@ -158,7 +158,7 @@ def main():
     import argparse
     ap = argparse.ArgumentParser()
     ap.add_argument("--testing", action="store_true")
-    ap.add_argument("--test-version", default="3.6")
+    ap.add_argument("--test-version", default="3.7")
     args = ap.parse_args()
     ver = f"{args.test_version if args.testing else version()}-{PKGREL}"
     fetch_wheels()

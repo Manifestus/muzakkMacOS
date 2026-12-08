@@ -1,6 +1,6 @@
 # Muzakk Player
 
-A small cmus-style music player with a GUI. Plays your MP3, FLAC and WAV library, and streams anything it can't find there from YouTube (audio only, nothing is saved).
+A stylized music player. Plays your MP3, FLAC and WAV library, and streams anything it can't find there from YouTube (audio only, nothing is saved).
 
 Playback is always gapless: the next track is decoded ahead and joined to the current one sample-for-sample in a single audio stream (MP3 encoder padding is trimmed using the LAME header). The only time a short gap can occur is when consecutive tracks have different sample rates, because the audio output has to be reopened.
 
@@ -63,7 +63,7 @@ Theme, custom colours, font, font sizes, backgrounds and transparency are rememb
 Everything opens inside the one Muzakk window and follows the theme: the Themes menu, questions and warnings, the export settings and the file and folder pickers are small panels on top of the player, not separate windows. (Right-click menus and the mini player are still their own small windows.)
 
 ## Song effects and presets
-The status line has a bar for **speed** (vinyl style, pitch follows), **reverb**, **pitch**, **bass** and **treble** (click a block, scroll, double-click to reset). **⚙ Settings** (top bar, or `/settings`) chooses which of them are shown; a hidden one is off. Since 3.6 the volume bar is 4x and the effect bars 2x their old length; in a narrow window they shorten as needed so the whole line stays visible.
+The status line has a bar for **speed** (vinyl style, pitch follows), **reverb**, **pitch** and **bass** (click a block, scroll, double-click to reset). **⚙ Settings** (top bar, or `/settings`) chooses which of them are shown; a hidden one is off. Since 3.6 the volume bar is 4x and the effect bars 2x their old length; in a narrow window they shorten as needed so the whole line stays visible.
 
 Muzakk opens at the window size it had when you last closed it (3.6), maximized if it was maximized.
 
@@ -72,10 +72,10 @@ Effects belong to the song: every song starts at the defaults. At the right of t
 - **reset** puts every value back to standard and removes the ● (greyed out when the song is already reset);
 - **render** writes a new file, "<title> (rendered)", with the saved values baked in (same format as the original; progress in the top bar). It is added to the library.
 
-Presets saved by older versions keep working; values they did not have (bass, treble) read as the defaults.
+Presets saved by older versions keep working; values they did not have (bass) read as the defaults; a treble value saved by 3.4-3.6 is ignored (treble was removed in 3.7).
 
 ## Visualizers
-**► Start Visualizer** (top bar, or `/visualizer`) shows the music as one of 11 visualizers in the spirit of the old Windows Media Player: Spectrum Bars, Oscilloscope, Ambience Swirl, Warp Tunnel, Starfield, Radial Spectrum, Fire Waves, Particle Fountain, Stereo Lissajous, Glitch Art (slow green rain of Japanese characters that fade as they fall) and Hacker Terminal (3.5: a fake hacking screen that types made-up code by itself; old lines are deleted as they scroll away). ◄ / ► or the arrow keys change it, and **▲** next to the name opens a list of all of them; **Full screen**, F, F11 or a double-click toggle full screen; Esc leaves full screen, then the visualizer.
+**► Start Visualizer** (top bar, or `/visualizer`) shows the music as one of 11 visualizers in the spirit of the old Windows Media Player: Oscilloscope, Spectrum Bars, Ambience Swirl, Warp Tunnel, Starfield, Radial Spectrum, Fire Waves, Particle Fountain, Stereo Lissajous, Glitch Art (slow green rain of Japanese characters that fade as they fall) and Hacker Terminal (3.5: a fake hacking screen that types made-up code by itself; old lines are deleted as they scroll away). ◄ / ► or the arrow keys change it, and **▲** next to the name opens a list of all of them; **Full screen**, F, F11 or a double-click toggle full screen; Esc leaves full screen, then the visualizer.
 
 **Modifiers (3.5):** **Edit** in the visualizer's bottom bar (or the E key) opens a panel with its **speed** (how fast it moves), **density** (how much of it there is) and **variance** (extra shapes in contrasting colours; in Hacker Terminal, code-website colours instead of green). Drag or scroll a slider, double-click it to reset it; **reset** puts all three back. Changes are live; **○ save** keeps them for that visualizer (it then shows **● saved**, and "saved" in the ▲ list). Press **Edit** again (or Esc) to close the panel.
 
@@ -88,7 +88,7 @@ Presets saved by older versions keep working; values they did not have (bass, tr
 Play, add to the queue or a playlist, open in the Muzakk Editor, edit metadata, **Open file location** (shows the file selected in Explorer, Dolphin or your file manager; YouTube songs once downloaded), download / move to Muzakk Files, remove.
 
 ## Mini player
-**▬ Mini** at the top right (or `/mini`) swaps the window for a small, borderless one with the song name (a long name scrolls from right to left), previous / play-pause / next, the volume and the song's effects as numbers (`vol spd rvb …`, scroll one to change it) and the command box. Drag it by any empty spot to move it. **On top** keeps it above other programs. **Full player** goes back; **×** goes back and pauses the music.
+**▬ Mini** at the top right (or `/mini`) swaps the window for a small, borderless one with the song name and artist (a long line scrolls from right to left), Previous / Play / Next buttons, the volume and the song's effects as numbers (`vol spd rvb …`, scroll one to change it) the song's progress on the right (`4:56/5:05`; scroll it to skip 5 s forward or back) and the command box, whose hint (and the player's latest message) shows inside it until you type. Drag it by any empty spot to move it. **On top** keeps it above other programs. **Full player** goes back to the main window.
 
 ## Footer and audio output
 The bottom line shows the playing song's format and bitrate and how much memory Muzakk itself is using. When the audio output changes (headphones unplugged, another device picked) playback pauses; press space to carry on.
@@ -107,7 +107,7 @@ Press `/` (or `:`) to open the command bar. Matching commands are suggested as y
 | `/speed 0.3-2` | playback speed; pitch follows speed, like a record |
 | `/reverb 0-200` | reverb amount in %, `0`/`off` turns it off |
 | `/pitch -12..12` | pitch in semitones, speed stays the same |
-| `/bass -12..12` `/treble -12..12` | bass / treble in dB |
+| `/bass -12..12` | bass in dB |
 | `/save` `/reset` `/render` | save the song's preset, reset it, render it to a new file |
 | `/settings` `/update` `/visualizer` | settings, check for updates, visualizers |
 | `/shuffle [on\|off]` `/repeat [off\|all\|one]` (`/loop`) | |
@@ -124,14 +124,16 @@ Press `/` (or `:`) to open the command bar. Matching commands are suggested as y
 ## Keys
 | Key | Action | Key | Action |
 |---|---|---|---|
-| space / c | pause / resume | enter / double-click | play highlighted |
-| ↑ ↓ / j k | move | pgup pgdn g G | page, top, bottom |
-| ← → | seek 5 s (shift: 30 s) | n / p | next / previous |
-| x / v | restart / stop | e | add highlighted to queue |
-| s / r | shuffle / repeat | + / - | volume |
-| i | jump to playing track | tab | switch pane |
+| space | play / pause | enter / double-click | play highlighted |
+| ↑ ↓ | move | pgup pgdn home end | page, top, bottom |
+| ← → | seek 5 s (shift: 30 s) | ctrl+← ctrl+→ (or p / n) | previous / next |
+| s | stop | q | add highlighted to queue |
+| + / - | volume | m | mute |
+| ctrl+s / ctrl+r | shuffle / repeat | [ / ] | speed |
+| ctrl+l | jump to playing track | tab | switch pane |
 | del | remove from the list shown (library, playlist, history) | ctrl+f | search |
-| ? | help | esc | close help / clear filter |
+| / | command bar | ? / f1 | help |
+| esc | close help / clear filter | | |
 
 **Media keys** on the keyboard (Play/Pause, Stop, Next, Previous) work everywhere, even while another program has the focus. On Linux Muzakk is an MPRIS player (`org.mpris.MediaPlayer2.muzakk`, needs PyGObject), so the desktop's media widget and lock screen controls work too; on Windows it registers the four media keys as hotkeys. If neither is possible they still work while a Muzakk window has the focus; the log says which at start-up. On the Muzakk Editor page Play/Pause and Stop drive the editor's own playback, and Next/Previous do nothing.
 

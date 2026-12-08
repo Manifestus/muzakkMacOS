@@ -1,6 +1,6 @@
-# Building Muzakk Player 3.6
+# Building Muzakk Player 3.7
 
-This folder is the complete source of Muzakk Player 3.6 (desktop) plus the separate Android app.
+This folder is the complete source of Muzakk Player 3.7 (desktop) plus the separate Android app.
 `README.md` is the user manual; `docs/ARCHITECTURE.md` maps the code, `docs/HISTORY.md` explains past decisions, `docs/LINUX.md` covers Linux specifics.
 
 ## What's here
@@ -27,14 +27,14 @@ Test with a throwaway data folder so you don't touch a real library: on Linux se
 - **Standard** (default): playback, YouTube streaming, editor, themes. No YouTube downloads.
 - **Downloads-enabled**: also YouTube download and "Move to Muzakk Files". It is switched on by a `DOWNLOADS_ENABLED` file next to `muzak.py`, or `MUZAKK_DOWNLOADS=1` when running from source. The build scripts make it with `--testing` / `-Testing`. This variant is for private use only; do not distribute it.
 
-The window title shows `3.6` only in the downloads-enabled variant (`BUILD_TAG` in `muzak.py`).
+The window title shows `3.7` only in the downloads-enabled variant (`BUILD_TAG` in `muzak.py`).
 
 ## Windows installer (on Windows)
 Needs Inno Setup 6, a Python 3.12 venv with `pyinstaller` + `requirements.txt`, and a folder holding `ffmpeg.exe` and `deno.exe` (these get bundled).
 ```powershell
 powershell -ExecutionPolicy Bypass -File packaging\build_windows.ps1 -Python <venv>\Scripts\python.exe -Bin <folder with ffmpeg.exe, deno.exe> -Iscc "<path>\ISCC.exe"
 ```
-Output: `build\installer\Muzakk-Player-3.6-Setup.exe` (`-Testing` puts the downloads variant in `build\testing\installer\`).
+Output: `build\installer\Muzakk-Player-3.7-Setup.exe` (`-Testing` puts the downloads variant in `build\testing\installer\`).
 
 ## Windows installer (on Linux, through Wine)
 `packaging/build_windows_wine.sh` does the same as `build_windows.ps1 -Testing` under Wine. Prepare a folder `$MUZAKK_BUILD` with:
@@ -42,16 +42,16 @@ Output: `build\installer\Muzakk-Player-3.6-Setup.exe` (`-Testing` puts the downl
 - `bin/ffmpeg.exe`, `bin/deno.exe`
 
 ```sh
-MUZAKK_BUILD=/path/to/that/folder packaging/build_windows_wine.sh 3.6
+MUZAKK_BUILD=/path/to/that/folder packaging/build_windows_wine.sh 3.7
 ```
-Output: `build/testing/installer/Muzakk-Player-3.6-Setup.exe`. Note this script always builds the downloads-enabled variant. Wine is not real Windows: check the installer on a real Windows machine.
+Output: `build/testing/installer/Muzakk-Player-3.7-Setup.exe`. Note this script always builds the downloads-enabled variant. Wine is not real Windows: check the installer on a real Windows machine.
 
 ## Arch Linux package
 ```sh
 python packaging/build_arch.py            # standard
 python packaging/build_arch.py --testing  # downloads-enabled
 ```
-Needs network access (it downloads the miniaudio and sounddevice wheels, which are not in the Arch repos) and `zstd` or the Python `zstandard` module. Output: `build/arch/muzakk-player-3.6.0-1-x86_64.pkg.tar.zst` (standard) or `muzakk-player-3.6-1-…` (`--testing`); install with `sudo pacman -U <file>`. Runtime dependencies are listed in `DEPENDS` in the script.
+Needs network access (it downloads the miniaudio and sounddevice wheels, which are not in the Arch repos) and `zstd` or the Python `zstandard` module. Output: `build/arch/muzakk-player-3.7.0-1-x86_64.pkg.tar.zst` (standard) or `muzakk-player-3.7-1-…` (`--testing`); install with `sudo pacman -U <file>`. Runtime dependencies are listed in `DEPENDS` in the script.
 
 ## Android APK
 Needs JDK 17 and the Android SDK (platform 35, build-tools 35).

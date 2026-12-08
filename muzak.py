@@ -1,4 +1,4 @@
-"""Muzakk Player - a small, keyboard-driven GUI music player in the spirit of cmus.
+"""Muzakk Player - a small, stylized, keyboard-driven GUI music player.
 
 Plays MP3 and FLAC, always gapless. Artists/albums on the left, tracks on the
 right, and a command bar: press / and type commands like a Discord music bot
@@ -60,7 +60,7 @@ except ImportError:
     Image = ImageTk = None
 
 APP_NAME = "Muzakk Player"
-__version__ = "3.6.0"
+__version__ = "3.7.0"
 EXTENSIONS = {".mp3", ".flac", ".wav"}
 ALL_ARTISTS = "\u0000all"
 YT_HISTORY = "\u0000yt"         # side-tree ids; playlists are "p\x01<name>"
@@ -977,7 +977,7 @@ def download_file(url, target, progress=None):
 # when there is no album (the usual case for YouTube downloads).
 # --------------------------------------------------------------------------- #
 DOWNLOADS = (RES_DIR / "DOWNLOADS_ENABLED").exists() or os.environ.get("MUZAKK_DOWNLOADS") == "1"
-BUILD_TAG = "3.6" if DOWNLOADS else ""
+BUILD_TAG = "3.7" if DOWNLOADS else ""
 MUZAKK_DIRNAME = "Muzakk Files"
 _BAD_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
@@ -3414,10 +3414,10 @@ class TrackList(tk.Frame):
         cv.bind("<MouseWheel>", lambda e: self.scroll(-3 if e.delta > 0 else 3))
         cv.bind("<Button-4>", lambda e: self.scroll(-3))
         cv.bind("<Button-5>", lambda e: self.scroll(3))
-        nav = ((("Up", "k"), lambda: self.cursor - 1), (("Down", "j"), lambda: self.cursor + 1),
+        nav = ((("Up",), lambda: self.cursor - 1), (("Down",), lambda: self.cursor + 1),
                (("Prior",), lambda: self.cursor - self._page()),
                (("Next",), lambda: self.cursor + self._page()),
-               (("Home", "g"), lambda: 0), (("End", "G"), lambda: len(self.rows) - 1))
+               (("Home",), lambda: 0), (("End",), lambda: len(self.rows) - 1))
         for keys, target in nav:
             for key in keys:
                 seq = f"<{key}>" if len(key) > 1 else key
@@ -6823,8 +6823,13 @@ class VisHacker(Vis):
                 yield toks or [("plain", " ")]
 
 
-VISUALIZERS = [VisBars, VisScope, VisAmbience, VisTunnel, VisStars, VisRadial, VisFire,
+# 3.7: Oscilloscope first, Hacker Terminal last
+VISUALIZERS = [VisScope, VisBars, VisAmbience, VisTunnel, VisStars, VisRadial, VisFire,
                VisParticles, VisLissajous, VisGlitch, VisHacker]
+# the 3.4-3.6 order, to read an old settings.json "visualizer" number
+VIS_ORDER_36 = ["Spectrum Bars", "Oscilloscope", "Ambience Swirl", "Warp Tunnel", "Starfield",
+                "Radial Spectrum", "Fire Waves", "Particle Fountain", "Stereo Lissajous",
+                "Glitch Art", "Hacker Terminal"]
 
 
 class Visualizer:
@@ -7273,16 +7278,16 @@ class Visualizer:
 FX_DEFS = [("speed", "speed", "spd", 0.3, 2.0, 1.0, 0.05, "cyan"),
            ("reverb", "reverb", "rvb", 0.0, 2.0, 0.0, 0.1, "purple"),
            ("pitch", "pitch", "pch", -12.0, 12.0, 0.0, 1.0, "green"),
-           ("bass", "bass", "bas", -12.0, 12.0, 0.0, 1.0, "yellow"),
-           ("treble", "treble", "tre", -12.0, 12.0, 0.0, 1.0, "blue")]
+           ("bass", "bass", "bas", -12.0, 12.0, 0.0, 1.0, "yellow")]
+# 3.7: treble removed (owner). The engine's EQ keeps its treble input, always 0; old
+# presets and settings that still hold "treble" are read without it.
 FX_KEYS = [d[0] for d in FX_DEFS]
 FX = {d[0]: d for d in FX_DEFS}
 FX_DEFAULTS = {d[0]: d[5] for d in FX_DEFS}
 FX_HINTS = {"speed": "playback speed, pitch follows like a record",
             "reverb": "a room around the music",
             "pitch": "key up or down in semitones, same tempo",
-            "bass": "low shelf, -12 to +12 dB",
-            "treble": "high shelf, -12 to +12 dB"}
+            "bass": "low shelf, -12 to +12 dB"}
 
 
 def fx_clamp(key, v):
@@ -7361,16 +7366,25 @@ class MiniPlayer:
         else:
             self._borderless()
 
-        self.title_line = MarqueeLine(w, size=11, width=54)
-        self.title_line.configure(pady=8)
-        self.title_line.pack(fill="x")
+        # 3.7: the ✻ spinner is back, in a label of its own beside the song line, so
+        # turning it never redraws (or restarts) the scrolling text
+        top = tk.Frame(w, bg=C["bg"], padx=10)
+        top.pack(fill="x")
+        self._spin = None
+        self.spin_lbl = tk.Label(top, text="", font=(SYM, 11), width=2, anchor="w",
+                                 fg=C["claude"], bg=C["bg"], padx=0, pady=0, bd=0)
+        self.spin_lbl.pack(side="left")
+        self.title_line = MarqueeLine(top, size=11, width=52)
+        self.title_line.configure(pady=8, padx=0)
+        self.title_line.pack(side="left", fill="x", expand=True)
 
         bar = tk.Frame(w, bg=C["bg"], padx=10)
         bar.pack(fill="x")
-        self.b_prev = self._button(bar, app.prev, icon="prev")
-        self.b_play = self._button(bar, app.toggle_pause, icon="play")
-        self.b_next = self._button(bar, app.next, icon="next")
-        self._button(bar, lambda: app.close_mini(pause=True), text="×", side="right")
+        # 3.7: text buttons in the same style as On top / Full player (one width, so
+        # Play/Pause does not jump); the × is gone, Full player does the same
+        self.b_prev = self._button(bar, app.prev, text="Previous", width=8)
+        self.b_play = self._button(bar, app.toggle_pause, text="Play", width=8)
+        self.b_next = self._button(bar, app.next, text="Next", width=8)
         self._button(bar, lambda: app.close_mini(pause=False), text="Full player", side="right")
         self.b_pin = self._button(bar, lambda: self.set_pinned(not app.mini_pinned),
                                   text="On top", side="right")
@@ -7378,11 +7392,22 @@ class MiniPlayer:
         # 3.4: the song's effects as numbers; scroll a number to change it,
         # double-click it to reset it. 3.5: the volume is one of them ("vol", scroll
         # it; it has no reset)
-        row2 = tk.Frame(w, bg=C["bg"])
+        # 3.7: the song's progress sits at the right, lined up with the Full player
+        # button and the command box; scroll it to seek
+        row2 = tk.Frame(w, bg=C["bg"], padx=10)
         row2.pack(fill="x", pady=(6, 0))
         self._hot, self._hot_job = None, None
-        fx = self.fx_line = RichLine(row2, size=9, width=60)
-        fx.pack(side="left")
+        pr = self.prog_line = RichLine(row2, size=9, width=0)
+        pr.configure(padx=0)
+        pr.pack(side="right")
+        pr.bind("<Enter>", lambda e: pr.configure(cursor="sb_h_double_arrow"))
+        pr.bind("<Leave>", lambda e: pr.configure(cursor="arrow"))
+        pr.bind("<MouseWheel>", lambda e: self._prog_wheel(e.delta > 0))
+        pr.bind("<Button-4>", lambda e: self._prog_wheel(True))
+        pr.bind("<Button-5>", lambda e: self._prog_wheel(False))
+        fx = self.fx_line = RichLine(row2, size=9, width=30)
+        fx.configure(padx=0)
+        fx.pack(side="left", fill="x", expand=True)
         fx.tag_bind("m_vol", "<Enter>", lambda e: fx.configure(cursor="sb_v_double_arrow"))
         fx.tag_bind("m_vol", "<Leave>", lambda e: fx.configure(cursor="arrow"))
         fx.bind("<MouseWheel>", lambda e: self._fx_wheel(e, e.delta > 0))
@@ -7400,18 +7425,23 @@ class MiniPlayer:
         inner = tk.Frame(box, bg=C["panel"], highlightthickness=1,
                          highlightbackground=C["claude"], highlightcolor=C["claude"])
         inner.pack(fill="x")
-        tk.Label(inner, text="❯", font=(SYM, 11), fg=C["claude"], bg=C["panel"],
-                 padx=8).pack(side="left")
+        # 3.7: the hint sits inside the box (in place of the ❯ and the line under it)
+        # and goes away as soon as something is typed; the player's latest message
+        # shows there for a few seconds
+        self._text = tk.StringVar(w)
         en = self.entry = tk.Entry(inner, bd=0, relief="flat", bg=C["panel"], fg=C["fg"],
                                    insertbackground=C["claude"], font=(MONO, 11),
-                                   selectbackground=C["cur_bg"], highlightthickness=0)
-        en.pack(side="left", fill="x", expand=True, ipady=5)
+                                   selectbackground=C["cur_bg"], highlightthickness=0,
+                                   textvariable=self._text)
+        en.pack(side="left", fill="x", expand=True, ipady=5, padx=8)
+        self.hint = tk.Label(inner, text=self.HINT, font=(MONO, 11), fg=C["faint"],
+                             bg=C["panel"], anchor="w", padx=0, pady=0, bd=0)
+        self.hint.bind("<Button-1>", lambda e: en.focus_set())
+        self._note_job = None
+        self._text.trace_add("write", lambda *a: self._hint_show())
         en.bind("<Return>", lambda e: (self._run(), "break")[1])
         en.bind("<Escape>", lambda e: (en.delete(0, "end"), w.focus_set(), "break")[2])
-        self.note_line = RichLine(w, size=9, width=54)
-        self.note_line.configure(pady=4)
-        self.note_line.pack(fill="x")
-        self.note_line.set([("type a song or a /command and press enter", "faint")])
+        w.after_idle(self._hint_show)
 
         # 3.5: no title bar, so dragging the window anywhere but a button or the
         # command box moves it (a Toplevel's bindings see its children's events)
@@ -7421,8 +7451,9 @@ class MiniPlayer:
 
         def key(seq, fn):
             w.bind(seq, lambda e: None if isinstance(e.widget, tk.Entry) else (fn(), "break")[1])
-        for seq, fn in (("<space>", app.toggle_pause), ("c", app.toggle_pause),
-                        ("n", app.next), ("b", app.next), ("p", app.prev), ("z", app.prev),
+        for seq, fn in (("<space>", app.toggle_pause), ("m", app.toggle_mute),
+                        ("n", app.next), ("p", app.prev),
+                        ("<Control-Right>", app.next), ("<Control-Left>", app.prev),
                         ("<Left>", lambda: app.seek_rel(-5)), ("<Right>", lambda: app.seek_rel(5)),
                         ("<plus>", lambda: app.set_volume(app.volume + 0.05)),
                         ("<equal>", lambda: app.set_volume(app.volume + 0.05)),
@@ -7430,14 +7461,17 @@ class MiniPlayer:
                         ("<slash>", lambda: self._type("/"))):
             key(seq, fn)
         self.set_pinned(app.mini_pinned)
+        self._prog = ""
         self.sync(app._now_parts())
         self.fx_sync()
+        self.win.after(250, self._prog_tick)
 
-    def _button(self, parent, cmd, icon=None, text="", side="left"):
+    def _button(self, parent, cmd, icon=None, text="", side="left", width=0):
         b = tk.Button(parent, text=text, command=cmd, font=(MONO, 9, "bold"), fg=C["fg"],
-                      bg=C["btn"], activebackground=C["cur_bg"], activeforeground=C["hi"],
-                      relief="flat", bd=0, highlightthickness=1, highlightbackground=C["line"],
-                      highlightcolor=C["line"], padx=10, pady=5, cursor="hand2", takefocus=0)
+                      width=width, bg=C["btn"], activebackground=C["cur_bg"],
+                      activeforeground=C["hi"], relief="flat", bd=0, highlightthickness=1,
+                      highlightbackground=C["line"], highlightcolor=C["line"], padx=10, pady=5,
+                      cursor="hand2", takefocus=0)
         if icon:
             b.configure(image=self._icon(icon), padx=12)
         b.bind("<Enter>", lambda e: b.configure(bg=C["btn_hover"]) if b.cget("bg") == C["btn"] else None)
@@ -7502,7 +7536,7 @@ class MiniPlayer:
                 pass
 
     def _drag_start(self, e):
-        if isinstance(e.widget, (tk.Button, tk.Entry)):
+        if isinstance(e.widget, (tk.Button, tk.Entry)) or e.widget is self.hint:
             self._drag = None
             return
         g = self.win.wm_geometry()
@@ -7544,19 +7578,31 @@ class MiniPlayer:
         self.b_pin.configure(text=("● " if on else "○ ") + "On top",
                              fg=C["green"] if on else C["dim"])
 
-    def sync(self, parts):
-        """Follow the player: the now-playing line and the play/pause icon.
-        3.6: without the spinning ✻ at the front, which redrew the line many times a
-        second and made the scrolling title hitch."""
-        lead = parts[0][0].strip() if parts else ""
-        if lead and lead in SPINNER and "sym" in (parts[0][1] or "").split():
-            parts = parts[1:]
-        self.title_line.set(parts, key=self.app.current)
-        e = self.app.engine
+    def sync(self, parts=None):
+        """Follow the player: the song line and the Play/Pause button.
+        3.7: only the song name and artist (no "Crooning…" or album), to save room.
+        parts (the main window's now-playing line) is not used any more."""
+        a, e = self.app, self.app.engine
+        t = a.meta(a.current) if a.current and e.playing else None
+        if t:
+            line = [(t["title"], "fg bold"), ("  -  ", "claude bold"),
+                    (t["track_artist"] or t["artist"], "cyan")]
+        else:
+            line = [("Not playing", "dim")]
+        self.title_line.set(line, key=a.current if t else None)
+        if not t:
+            spin = ("○", "faint")
+        elif e.paused:
+            spin = ("■", "yellow")
+        else:
+            spin = (SPINNER[a.spin_i % len(SPINNER)], "yellow" if not e.started else "claude")
+        if spin != self._spin:              # only the label changes, nothing else redraws
+            self._spin = spin
+            self.spin_lbl.configure(text=spin[0], fg=C[spin[1]])
         kind = "pause" if e.playing and not e.paused else "play"
         if kind != self._kind:
             self._kind = kind
-            self.b_play.configure(image=self._icon(kind))
+            self.b_play.configure(text="Pause" if kind == "pause" else "Play")
 
     def _fx_wheel(self, e, up):
         tags = self.fx_line.tag_names(f"@{e.x},{e.y}")
@@ -7603,16 +7649,83 @@ class MiniPlayer:
         if parts:
             parts[-1] = ("", "")
         self.fx_line.set(parts)
+        self._prog_sync()
+
+    def _prog_sync(self):
+        """3.7: the song's progress (4:56/5:05, hours when the song is that long), in
+        the hint's grey; it lights up for a moment when it is scrolled."""
+        self._prog = self._progress()
+        hot = self._hot == "m_prog"
+        parts = [(self._prog, "claude_hi bold" if hot else "faint")] if self._prog else []
+        pr = self.prog_line
+        want = pr.text_width(parts) + 2 if parts else 1
+        if int(pr.cget("width")) != want:
+            tk.Canvas.configure(pr, width=want)
+        pr.set(parts)
+
+    def _prog_wheel(self, up):
+        if self._progress():
+            self.app.seek_rel(5 if up else -5)
+            self._flash("m_prog")
+        return "break"
+
+    def _progress(self):
+        a, e = self.app, self.app.engine
+        t = a.meta(a.current) if a.current and e.playing else None
+        if not t:
+            return ""
+        total = fmt_time(t["length"]) if t["length"] else "live"
+        return f"{fmt_time(e.position())}/{total}"
+
+    def _prog_tick(self):
+        """Redraw the effects line when the shown progress changes."""
+        try:
+            if not self.win.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        if self._progress() != self._prog:
+            self._prog_sync()
+        self.win.after(250, self._prog_tick)
+
+    HINT = "type a song or a /command and press enter"
+
+    def _hint_show(self):
+        """The hint (or a message) shows while the command box is empty."""
+        try:
+            if self._text.get():
+                self.hint.place_forget()
+            else:
+                self.hint.place(in_=self.entry, x=3, rely=0.5, anchor="w",
+                                relwidth=1.0, width=-3)    # the caret stays visible
+        except tk.TclError:
+            pass
 
     def note(self, parts):
-        """Show the latest line of the player's log under the command box."""
-        self.note_line.set([(t.replace("\n", " "), tags) for t, tags in parts])
+        """3.7: the player's latest log line shows in the command box's hint for a
+        few seconds, then the hint comes back."""
+        text = " ".join("".join(t for t, _ in parts).replace("\n", " ").split())
+        if not text:
+            return
+        self.hint.configure(text=text)
+        if self._note_job:
+            self.win.after_cancel(self._note_job)
+        self._note_job = self.win.after(4000, self._note_end)
+
+    def _note_end(self):
+        self._note_job = None
+        try:
+            self.hint.configure(text=self.HINT)
+        except tk.TclError:
+            pass
 
     def retheme(self):
         self._icons.clear()
-        self._kind = None
-        self.b_prev.configure(image=self._icon("prev"))
-        self.b_next.configure(image=self._icon("next"))
+        self._kind = self._spin = None
+        try:
+            self.hint.configure(fg=C["faint"], bg=C["panel"])
+        except tk.TclError:
+            pass
         self.set_pinned(self.app.mini_pinned)
         self.sync(self.app._now_parts())
         self.fx_sync()
@@ -7667,7 +7780,14 @@ class Muzak(tk.Tk):
         shown = s.get("fx_controls") if isinstance(s.get("fx_controls"), dict) else {}
         self.fx_shown = {k: bool(shown.get(k, True)) for k in FX_KEYS}
         self.render_job = None          # (title, fraction) while a song is being rendered
-        self.vis_index = int(s.get("visualizer", 0)) if str(s.get("visualizer", 0)).isdigit() else 0
+        # 3.7: kept by name ("visualizer_name"), since the list order changed; an older
+        # settings.json only has the number in the 3.6 order
+        names = [v.name for v in VISUALIZERS]
+        vname = s.get("visualizer_name")
+        if vname not in names:
+            old = int(s.get("visualizer", 0)) if str(s.get("visualizer", 0)).isdigit() else 0
+            vname = VIS_ORDER_36[old] if old < len(VIS_ORDER_36) else names[0]
+        self.vis_index = names.index(vname) if vname in names else 0
         self.visualizer = None
         # 3.6: the window opens at the size it had when Muzakk was last closed
         # (setting "window": {w, h, max}); a smaller screen shrinks it to fit
@@ -8022,7 +8142,7 @@ class Muzak(tk.Tk):
     def _hint_parts(self):
         parts = []
         for key, desc in (("/", "commands"), ("space", "pause"), ("enter", "play"),
-                          ("←/→", "seek"), ("n/p", "next/prev"), ("e", "queue"),
+                          ("←/→", "seek"), ("n/p", "next/prev"), ("q", "queue"),
                           ("tab", "switch pane"), ("?", "help")):
             parts += [(key, "claude_hi"), (f" {desc}   ", "faint")]
         return parts
@@ -8080,10 +8200,12 @@ class Muzak(tk.Tk):
             return handler
 
         vol = self.set_volume
+        # 3.7: common media player keys instead of cmus ones
         binds = {
-            "<space>": self.toggle_pause, "<Return>": self._enter, "c": self.toggle_pause,
-            "x": self.play_or_restart, "v": self.stop,
-            "n": self.next, "b": self.next, "p": self.prev, "z": self.prev,
+            "<space>": self.toggle_pause, "<Return>": self._enter, "s": self.stop,
+            "n": self.next, "p": self.prev,
+            "<Control-Right>": self.next, "<Control-Left>": self.prev,
+            "m": self.toggle_mute,
             "<Left>": lambda: self.seek_rel(-5), "<Right>": lambda: self.seek_rel(5),
             "<Shift-Left>": lambda: self.seek_rel(-30), "<Shift-Right>": lambda: self.seek_rel(30),
             "<plus>": lambda: vol(self.volume + 0.05), "<equal>": lambda: vol(self.volume + 0.05),
@@ -8092,15 +8214,18 @@ class Muzak(tk.Tk):
             "<bracketright>": lambda: self.set_speed(self.speed + 0.05),
             "<braceleft>": lambda: self.set_reverb(self.reverb - 0.1),
             "<braceright>": lambda: self.set_reverb(self.reverb + 0.1),
-            "s": self.toggle_shuffle, "r": self.cycle_repeat, "i": self.reveal_current,
-            "e": self.queue_cursor, "q": self.queue_cursor, "<Delete>": self.remove_cursor,
-            "<slash>": lambda: self.open_cmd("/"), "<colon>": lambda: self.open_cmd("/"),
-            "<question>": self.c_help, "<Escape>": self._escape,
+            "<Control-s>": self.toggle_shuffle, "<Control-S>": self.toggle_shuffle,
+            "<Control-r>": self.cycle_repeat, "<Control-R>": self.cycle_repeat,
+            "<Control-l>": self.reveal_current, "<Control-L>": self.reveal_current,
+            "q": self.queue_cursor, "<Delete>": self.remove_cursor,
+            "<slash>": lambda: self.open_cmd("/"),
+            "<question>": self.c_help, "<F1>": self.c_help, "<Escape>": self._escape,
             "<Tab>": self._switch_pane, "<Shift-Tab>": self._switch_pane,
             "<Control-f>": lambda: self.open_cmd("/search "),
         }
         for seq, fn in binds.items():
-            self.bind_all(seq, k(fn, arrows="Left" in seq or "Right" in seq))
+            self.bind_all(seq, k(fn, arrows=seq in ("<Left>", "<Right>",
+                                                    "<Shift-Left>", "<Shift-Right>")))
         try:
             self.bind_all("<ISO_Left_Tab>", k(self._switch_pane))   # Shift+Tab on X11
         except tk.TclError:
@@ -8157,7 +8282,6 @@ class Muzak(tk.Tk):
             "reverb": ("<0-200>", "Reverb amount in %, 0 = off", self.c_reverb),
             "pitch": ("<-12..12>", "Pitch in semitones, speed stays the same", self.c_pitch),
             "bass": ("<-12..12>", "Bass in dB, 0 = flat", lambda a: self.c_eq("bass", a)),
-            "treble": ("<-12..12>", "Treble in dB, 0 = flat", lambda a: self.c_eq("treble", a)),
             "save": ("", "Save the song's effects as its preset", lambda a: self.save_preset()),
             "reset": ("", "Reset the song's effects and forget its preset",
                       lambda a: self.reset_preset()),
@@ -8892,15 +9016,16 @@ class Muzak(tk.Tk):
                       (" " * self._pad(head, args), ""), (desc, "dim"),
                       ("   on" if on else "", "green")], see=False)
         self.say([("✻ ", "sym claude"), ("Keys", "claude bold")], see=False)
-        keys = [("space / c", "pause, resume"), ("enter", "play highlighted"),
-                ("↑↓ j k", "move"), ("pgup pgdn g G", "page, top, bottom"),
-                ("← →", "seek 5 s (shift: 30 s)"), ("n / p", "next, previous"),
-                ("x / v", "restart, stop"), ("e", "add highlighted to queue"),
-                ("s / r", "shuffle, repeat"), ("+ / -", "volume"),
+        keys = [("space", "play, pause"), ("enter", "play highlighted"),
+                ("↑ ↓", "move"), ("pgup pgdn home end", "page, top, bottom"),
+                ("← →", "seek 5 s (shift: 30 s)"), ("ctrl+← →", "previous, next"),
+                ("n / p", "next, previous"), ("s", "stop"),
+                ("+ / -", "volume"), ("m", "mute"),
+                ("ctrl+s / ctrl+r", "shuffle, repeat"), ("q", "add highlighted to queue"),
                 ("[ / ]", "speed"), ("{ / }", "reverb"),
-                ("i", "jump to playing track"), ("tab", "switch pane"),
-                ("del", "remove from list shown"), ("/ or :", "command bar"),
-                ("ctrl+f", "search"), ("esc", "clear filter"),
+                ("ctrl+l", "jump to playing track"), ("tab", "switch pane"),
+                ("del", "remove from list shown"), ("/", "command bar"),
+                ("ctrl+f", "search"), ("esc", "clear filter"), ("? / f1", "help"), ("", ""),
                 ("right-click", "song / folder menus"), ("drag", "songs onto a playlist"),
                 ("ctrl+click", "add/remove a song"), ("shift+click", "select a range"),
                 ("shift+↑↓", "extend selection"), ("ctrl+↑↓", "move, keep selection"),
@@ -8908,7 +9033,7 @@ class Muzak(tk.Tk):
         for i in range(0, len(keys), 2):
             parts = []
             for key, desc in keys[i:i + 2]:
-                parts += [("  " + key.ljust(15), "claude_hi"), (desc.ljust(28), "dim")]
+                parts += [("  " + key.ljust(19), "claude_hi"), (desc.ljust(28), "dim")]
             self.say(parts, see=False)
         self.log.see_item(start)
 
@@ -11138,6 +11263,14 @@ class Muzak(tk.Tk):
         if getattr(self, "media", None) is not None:
             self.media.update(*self._media_state(), volume=self.volume)
 
+    def toggle_mute(self):
+        """3.7: M mutes; again brings the volume back."""
+        if self.volume > 0:
+            self._unmute_to = self.volume
+            self.set_volume(0)
+        else:
+            self.set_volume(getattr(self, "_unmute_to", 0) or 0.5)
+
     # ---- media keys ----------------------------------------------------- #
     MEDIA_KEYSYMS = {"XF86AudioPlay": "play_pause", "XF86AudioPause": "pause",
                      "XF86AudioStop": "stop", "XF86AudioNext": "next",
@@ -11236,9 +11369,6 @@ class Muzak(tk.Tk):
 
     def set_bass(self, v):
         self.set_fx("bass", v)
-
-    def set_treble(self, v):
-        self.set_fx("treble", v)
 
     # ---- per-song presets (3.3; reset and render 3.4) -------------------- #
     def _fx_now(self):
@@ -11580,6 +11710,7 @@ class Muzak(tk.Tk):
                                   "font_sizes": self.font_sizes,
                                   "fx_controls": self.fx_shown,
                                   "visualizer": self.vis_index,
+                                  "visualizer_name": VISUALIZERS[self.vis_index].name,
                                   "vis_mods": self.vis_mods,
                                   "window": self._window_state(),
                                   "experimental": {"bpmmatch": self.exp["bpmmatch"],

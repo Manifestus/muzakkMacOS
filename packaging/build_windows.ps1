@@ -1,6 +1,6 @@
 # Builds "Muzakk Player" for Windows: PyInstaller app folder, then Inno Setup installer.
 #   powershell -ExecutionPolicy Bypass -File packaging\build_windows.ps1 [-Python <python.exe>] [-Bin <dir>] [-Testing]
-# -Testing builds the PRIVATE test variant (3.6) with YouTube downloads and
+# -Testing builds the PRIVATE test variant (3.7) with YouTube downloads and
 # 'Move to Muzakk Files' switched on, into build\testing. Never distribute it.
 # The Python used needs: pyinstaller miniaudio mutagen numpy sounddevice pillow "yt-dlp[default]"
 # -Bin must hold ffmpeg.exe and deno.exe (bundled for YouTube streaming).
@@ -9,7 +9,7 @@ param(
     [string]$Bin = "$env:LOCALAPPDATA\Programs\muzakk-build\bin",
     [string]$Iscc = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
     [switch]$Testing,
-    [string]$TestVersion = "3.6"
+    [string]$TestVersion = "3.7"
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot

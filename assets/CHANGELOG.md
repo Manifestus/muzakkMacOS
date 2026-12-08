@@ -1,5 +1,12 @@
 # Muzakk Player changelog
 
+## 3.7
+- Visualizers: Oscilloscope is now first in the list.
+- Mini player: shows just "song - artist", Previous / Play / Next as text buttons, and the song's progress (4:56/5:05) on the right; scroll it to skip forward or back. The hint now sits inside the command box, and the × button is gone (Full player does the same).
+- Simplified keyboard navigation.
+- Mini player: the ✻ animation is back, beside the song name; it no longer makes long names stutter as they scroll.
+- Effects: treble removed. Songs saved with a treble setting now play with treble at 0; their other saved effects are kept.
+
 ## 3.6
 - Status line: the volume bar is 4x longer and the effect bars twice as long. In a narrow window they shorten as needed so nothing is cut off.
 - Mini player: the spinning ✻ before the song name is gone, so long names scroll smoothly.
