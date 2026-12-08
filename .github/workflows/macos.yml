@@ -31,7 +31,7 @@ jobs:
           path: build/macos/*.dmg
           if-no-files-found: error
 
-  # pushing a tag such as v3.7.0 publishes both DMGs as a GitHub Release
+  # a v* tag (pushed, or a manual run on it) puts both DMGs on that GitHub Release
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: build
@@ -47,6 +47,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dmg/*.dmg --clobber --repo "$GITHUB_REPOSITORY"
+            exit 0
+          fi
           gh release create "$GITHUB_REF_NAME" dmg/*.dmg --repo "$GITHUB_REPOSITORY" \
             --title "Muzakk Player ${GITHUB_REF_NAME#v} for macOS" \
             --notes "Download the DMG for your Mac: **arm64** for Apple Silicon (M1 and later), **x86_64** for Intel.
