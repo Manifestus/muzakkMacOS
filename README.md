@@ -63,7 +63,9 @@ Theme, custom colours, font, font sizes, backgrounds and transparency are rememb
 Everything opens inside the one Muzakk window and follows the theme: the Themes menu, questions and warnings, the export settings and the file and folder pickers are small panels on top of the player, not separate windows. (Right-click menus and the mini player are still their own small windows.)
 
 ## Song effects and presets
-The status line has a bar for **speed** (vinyl style, pitch follows), **reverb**, **pitch**, **bass** and **treble** (click a block, scroll, double-click to reset). **⚙ Settings** (top bar, or `/settings`) chooses which of them are shown; a hidden one is off.
+The status line has a bar for **speed** (vinyl style, pitch follows), **reverb**, **pitch**, **bass** and **treble** (click a block, scroll, double-click to reset). **⚙ Settings** (top bar, or `/settings`) chooses which of them are shown; a hidden one is off. Since 3.6 the volume bar is 4x and the effect bars 2x their old length; in a narrow window they shorten as needed so the whole line stays visible.
+
+Muzakk opens at the window size it had when you last closed it (3.6), maximized if it was maximized.
 
 Effects belong to the song: every song starts at the defaults. At the right of the seek bar:
 - **save** keeps the current values for this song (a yellow ● appears before its title in the list);

@@ -60,7 +60,7 @@ except ImportError:
     Image = ImageTk = None
 
 APP_NAME = "Muzakk Player"
-__version__ = "3.5.0"
+__version__ = "3.6.0"
 EXTENSIONS = {".mp3", ".flac", ".wav"}
 ALL_ARTISTS = "\u0000all"
 YT_HISTORY = "\u0000yt"         # side-tree ids; playlists are "p\x01<name>"
@@ -977,7 +977,7 @@ def download_file(url, target, progress=None):
 # when there is no album (the usual case for YouTube downloads).
 # --------------------------------------------------------------------------- #
 DOWNLOADS = (RES_DIR / "DOWNLOADS_ENABLED").exists() or os.environ.get("MUZAKK_DOWNLOADS") == "1"
-BUILD_TAG = "3.5" if DOWNLOADS else ""
+BUILD_TAG = "3.6" if DOWNLOADS else ""
 MUZAKK_DIRNAME = "Muzakk Files"
 _BAD_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
@@ -2830,6 +2830,15 @@ class RichLine(Backed, tk.Canvas):
 
     def tag_bind(self, tag, sequence=None, func=None, add=None):
         return super().tag_bind("t_" + tag, sequence, func, add)
+
+    def text_width(self, parts):
+        """Pixel width of a one-line [(text, tags)] in this line's fonts (3.6)."""
+        n = 0
+        for text, tags in parts:
+            tags = tags.split() if tags else []
+            font = self.symf if "sym" in tags else self.bold if "bold" in tags else self.font
+            n += font.measure(text.replace("\n", ""))
+        return n
 
     def tag_names(self, index=None):
         """Tags of the piece at "@x,y"."""
@@ -7536,7 +7545,12 @@ class MiniPlayer:
                              fg=C["green"] if on else C["dim"])
 
     def sync(self, parts):
-        """Follow the player: the now-playing line and the play/pause icon."""
+        """Follow the player: the now-playing line and the play/pause icon.
+        3.6: without the spinning ✻ at the front, which redrew the line many times a
+        second and made the scrolling title hitch."""
+        lead = parts[0][0].strip() if parts else ""
+        if lead and lead in SPINNER and "sym" in (parts[0][1] or "").split():
+            parts = parts[1:]
         self.title_line.set(parts, key=self.app.current)
         e = self.app.engine
         kind = "pause" if e.playing and not e.paused else "play"
@@ -7655,6 +7669,21 @@ class Muzak(tk.Tk):
         self.render_job = None          # (title, fraction) while a song is being rendered
         self.vis_index = int(s.get("visualizer", 0)) if str(s.get("visualizer", 0)).isdigit() else 0
         self.visualizer = None
+        # 3.6: the window opens at the size it had when Muzakk was last closed
+        # (setting "window": {w, h, max}); a smaller screen shrinks it to fit
+        self.win_size, self.win_max = None, False
+        win = s.get("window") if isinstance(s.get("window"), dict) else {}
+        try:
+            ww = max(780, min(int(win["w"]), self.winfo_screenwidth()))
+            wh = max(500, min(int(win["h"]), self.winfo_screenheight() - 40))
+            self.win_size = (ww, wh)
+            self.geometry(f"{ww}x{wh}")
+        except (KeyError, TypeError, ValueError):
+            pass
+        if win.get("max") is True:
+            self.win_max = True
+            self.after_idle(lambda: self._set_zoomed(True))
+        self.bind("<Configure>", self._window_resized, add="+")
         # 3.5: saved visualizer modifiers, {visualizer name: {speed, density, variance}}
         self.vis_mods = {}
         vm = s.get("vis_mods")
@@ -7940,6 +7969,7 @@ class Muzak(tk.Tk):
         self.status.tag_bind("c_shuffle", "<Button-1>", lambda e: self.toggle_shuffle())
         self.status.tag_bind("c_repeat", "<Button-1>", lambda e: self.cycle_repeat())
         self.status.bind("<MouseWheel>", self._status_wheel)
+        self.status.bind("<Configure>", lambda e: self._update_status(), add="+")
         self.status.bind("<Button-4>", lambda e: (setattr(e, "delta", 120), self._status_wheel(e))[1])
         self.status.bind("<Button-5>", lambda e: (setattr(e, "delta", -120), self._status_wheel(e))[1])
         # double-click a control to reset it (speed back to 1.00x, reverb off, ...)
@@ -11420,17 +11450,31 @@ class Muzak(tk.Tk):
         return lead + self._track_parts(t) + tail
 
     def _update_status(self):
-        self.status.set(self._status_parts())
+        self.status.set(self._status_parts(fit=self.status))
         self.preset_line.set(self._preset_parts())
         if self.mini is not None:
             self.mini.fx_sync()
 
-    def _status_parts(self):
+    def _status_parts(self, fit=None):
+        """3.6: the bars are twice as long, the volume bar 4x. fit: the RichLine it
+        goes in; when the window is too narrow for that, the bars get shorter (down to
+        the 3.5 length and below) so nothing is cut off."""
         many = sum(self.fx_shown.values()) > 3
-        w = 3 if many else 6                     # narrower bars with more controls
+        base = 3 if many else 6                  # narrower bars with more controls
+        room = fit.winfo_width() - 2 * fit._geo["padx"] if fit is not None else 0
+        if room <= 40:                           # not laid out yet: full length
+            return self._status_bars(base, many)
+        for W in range(base, 0, -1):
+            parts = self._status_bars(W, many)
+            if fit.text_width(parts) <= room:
+                return parts
+        return parts
+
+    def _status_bars(self, W, many):
         gap = "  " if many else "   "
 
-        def bar(label, frac, col, tag, value, lit_on=True):
+        def bar(label, frac, col, tag, value, lit_on=True, scale=1):
+            w = W * scale
             k = max(0, min(w, round(frac * w)))
             return [(f"{gap}{label} ", "dim " + tag), ("█" * k, col + " " + tag),
                     ("░" * (w - k), "faint " + tag),
@@ -11440,7 +11484,8 @@ class Muzak(tk.Tk):
                  (gap, ""),
                  ("repeat ", ("dim" if self.repeat != "off" else "faint") + " c_repeat"),
                  (self.repeat, ("blue bold" if self.repeat != "off" else "faint") + " c_repeat")]
-        parts += bar("vol", self.volume, "pink", "c_vol", f"{round(self.volume * 100)}%")
+        parts += bar("vol", self.volume, "pink", "c_vol", f"{round(self.volume * 100)}%",
+                     scale=4)
         for k in FX_KEYS:
             if self.fx_shown.get(k, True):
                 _, label, short, lo, hi, dflt, _, col = FX[k]
@@ -11449,7 +11494,7 @@ class Muzak(tk.Tk):
                 v = getattr(self, k)
                 txt = fx_text(k, v, short=many and k in ("bass", "treble"))
                 parts += bar(label, (v - lo) / (hi - lo), col, "c_" + k, txt,
-                             k == "speed" or v != dflt)
+                             k == "speed" or v != dflt, scale=2)
         short = {"bpmmatch": "bpm", "flow": "flow", "karaoke": "kar", "8d": "8d"}
         on = [short[n] for n in short if self.exp[n]]
         if on:
@@ -11536,8 +11581,47 @@ class Muzak(tk.Tk):
                                   "fx_controls": self.fx_shown,
                                   "visualizer": self.vis_index,
                                   "vis_mods": self.vis_mods,
+                                  "window": self._window_state(),
                                   "experimental": {"bpmmatch": self.exp["bpmmatch"],
                                                    "flow": self.exp["flow"]}})
+
+    # ---- window size (3.6) ---------------------------------------------- #
+    def _is_zoomed(self):
+        try:
+            if sys.platform == "win32" or self.tk.call("tk", "windowingsystem") == "aqua":
+                return self.state() == "zoomed"
+            return bool(int(self.attributes("-zoomed")))
+        except (tk.TclError, ValueError):
+            return False
+
+    def _set_zoomed(self, on):
+        try:
+            if sys.platform == "win32" or self.tk.call("tk", "windowingsystem") == "aqua":
+                self.state("zoomed" if on else "normal")
+            else:
+                self.attributes("-zoomed", bool(on))
+        except tk.TclError:
+            pass
+
+    def _window_resized(self, e):
+        """Remember the window's normal size and whether it is maximized; full
+        screen (the visualizer), the mini player and minimizing don't count."""
+        if e.widget is not self:
+            return
+        try:
+            if self.state() != "normal" and self.state() != "zoomed":
+                return                              # withdrawn (mini player) or minimized
+            if self.attributes("-fullscreen"):
+                return
+        except tk.TclError:
+            return
+        self.win_max = self._is_zoomed()
+        if not self.win_max and e.width >= 200 and e.height >= 200:
+            self.win_size = (e.width, e.height)
+
+    def _window_state(self):
+        w, h = self.win_size or (1120, 740)
+        return {"w": int(w), "h": int(h), "max": bool(self.win_max)}
 
     def on_close(self):
         if self.editor is not None:

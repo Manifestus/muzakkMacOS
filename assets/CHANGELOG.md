@@ -1,5 +1,10 @@
 # Muzakk Player changelog
 
+## 3.6
+- Status line: the volume bar is 4x longer and the effect bars twice as long. In a narrow window they shorten as needed so nothing is cut off.
+- Mini player: the spinning ✻ before the song name is gone, so long names scroll smoothly.
+- The window opens at the size you left it (and maximized if it was).
+
 ## 3.5
 - Settings: "Check for updates" now answers right there ("Up to date", or "New version found" with an Update now button) instead of closing the settings.
 - Settings: this changelog, under the Changelog button.

@@ -1,7 +1,7 @@
 ; Inno Setup script for Muzakk Player. Build with packaging\build_windows.ps1.
 #define AppName "Muzakk Player"
 #ifndef AppVersion
-  #define AppVersion "3.5"
+  #define AppVersion "3.6"
 #endif
 #ifndef DistDir
   #define DistDir "..\build\dist"
