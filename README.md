@@ -1,6 +1,6 @@
 # Muzakk Player
 
-A stylized music player. Plays your MP3, FLAC and WAV library, and streams anything it can't find there from YouTube (audio only, nothing is saved).
+A stylized music player. Plays your MP3, FLAC and WAV library, and streams anything it can't find there from YouTube.
 
 Playback is always gapless: the next track is decoded ahead and joined to the current one sample-for-sample in a single audio stream (MP3 encoder padding is trimmed using the LAME header). The only time a short gap can occur is when consecutive tracks have different sample rates, because the audio output has to be reopened.
 
