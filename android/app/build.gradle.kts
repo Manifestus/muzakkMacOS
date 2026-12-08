@@ -44,7 +44,7 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             if (keyProps.isNotEmpty()) signingConfig = signingConfigs.getByName("release")
         }
     }
@@ -52,6 +52,7 @@ android {
     buildFeatures { buildConfig = true }
 
     compileOptions {
+        isCoreLibraryDesugaringEnabled = true      // NewPipeExtractor uses java.nio / java.time
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
@@ -68,4 +69,9 @@ dependencies {
     implementation("androidx.media3:media3-session:1.5.1")
     implementation("androidx.activity:activity-ktx:1.9.3")
     implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.media3:media3-datasource:1.5.1")
+    // 1.5: YouTube search, streams and downloads (the same extractor NewPipe uses)
+    implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.27.1")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")
 }

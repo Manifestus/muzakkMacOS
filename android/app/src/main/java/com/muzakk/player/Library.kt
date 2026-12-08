@@ -42,10 +42,12 @@ class Lib(val tracks: Map<Long, Track>) {
 }
 
 object Library {
-    private val EXT = setOf("mp3", "flac")
+    // 1.5: m4a for the songs downloaded from YouTube (and any other AAC/Opus/WAV files)
+    private val EXT = setOf("mp3", "flac", "m4a", "opus", "ogg", "wav")
 
-    /** Reads MP3/FLAC entries from Android's media index (fast; no file parsing). */
+    /** Reads music entries from Android's media index (fast; no file parsing). */
     fun scan(ctx: Context): Lib {
+        val dlMeta = Yt.downloadMeta(ctx)
         val uri = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
         val base = arrayOf(
             MediaStore.Audio.Media._ID, MediaStore.Audio.Media.TITLE, MediaStore.Audio.Media.ARTIST,
@@ -78,6 +80,12 @@ object Library {
                 val artist = clean(c.getString(iArtist))
                 val albumArtist = if (iAA >= 0) clean(c.getString(iAA)) else ""
                 val tn = if (c.isNull(iTrack)) 0 else c.getInt(iTrack)   // disc * 1000 + track
+                val dl = dlMeta[name]
+                if (dl != null) {        // a YouTube download: the names it had on YouTube
+                    out[id] = Track(id, dl.first.ifEmpty { name.substringBeforeLast('.') },
+                        dl.second.ifEmpty { "Unknown Artist" }, dl.second, Yt.FOLDER, 0, 0, c.getLong(iDur))
+                    continue
+                }
                 out[id] = Track(
                     id = id,
                     title = clean(c.getString(iTitle)).ifEmpty { name.substringBeforeLast('.') },

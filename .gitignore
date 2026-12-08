@@ -1,0 +1,10 @@
+__pycache__/
+.venv/
+build/
+android/.gradle/
+android/.kotlin/
+android/app/build/
+android/local.properties
+# release signing key + passwords: keep private, never push
+android/muzakk-release.jks
+android/keystore.properties

@@ -11,43 +11,102 @@ import android.text.style.StyleSpan
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-/** Same palette as the desktop player: dark terminal with Claude-orange accents. */
+/**
+ * The live palette, the same themes as the desktop player (1.5). A theme is 15 base
+ * colours (THEME_BASE); the rest is derived like the desktop's derive_palette. Changing
+ * theme recreates the activity, so views just read Pal when they are built.
+ */
 object Pal {
     private fun c(s: String) = Color.parseColor(s)
-    val bg = c("#141413")
-    val panel = c("#1c1c1a")
-    val line = c("#2e2e2b")
-    val fg = c("#ecebe6")
-    val white = c("#ffffff")
-    val dim = c("#8b8a84")
-    val faint = c("#5a5954")
-    val claude = c("#d97757")
-    val claudeHi = c("#f2a582")
-    val green = c("#4eba65")
-    val cyan = c("#4fd6e8")
-    val blue = c("#7aa2f7")
-    val purple = c("#b48cff")
-    val pink = c("#f472b6")
-    val yellow = c("#e8c468")
-    val red = c("#ff6b80")
-    val curBg = c("#1f3150")
-    val playBg = c("#2b1d17")
-    val barBg = c("#2a2a27")
 
-    private val stops = intArrayOf(claude, pink, purple, blue)
+    var bg = c("#141413"); var panel = c("#1c1c1a"); var line = c("#2e2e2b")
+    var fg = c("#ecebe6"); var white = c("#ffffff"); var dim = c("#8b8a84"); var faint = c("#5a5954")
+    var claude = c("#d97757"); var claudeHi = c("#f2a582")
+    var green = c("#4eba65"); var cyan = c("#4fd6e8"); var blue = c("#7aa2f7")
+    var purple = c("#b48cff"); var pink = c("#f472b6"); var yellow = c("#e8c468"); var red = c("#ff6b80")
+    var curBg = c("#1f3150"); var playBg = c("#2b1d17"); var barBg = c("#2a2a27")
+    var btn = c("#262624")
+    var name = "Claude"
+
+    private var stops = intArrayOf(claude, pink, purple, blue)
+
+    /** Themes in the desktop's order (no Custom on Android). */
+    val THEMES: List<String> get() = THEME_BASE.keys.toList()
+
+    /** The picture shipped for a theme (assets/backgrounds), as on the desktop. */
+    val THEME_BACKGROUNDS = mapOf("Halo Reach" to "halo-reach.jpg", "PlayStation" to "playstation.jpg")
+    const val DEFAULT_THEME = "Halo Reach"
+    const val BG_DIM = 0.6f
+    val THEME_BG_DIM = mapOf("PlayStation" to 0.7f, "Halo Reach" to 0.5f)
+
+    // keys: bg panel fg dim claude claudeHi curBg hi cyan purple yellow green red pink blue
+    val THEME_BASE: Map<String, Array<String>> = linkedMapOf(
+        "Claude" to arrayOf("#141413", "#1c1c1a", "#ecebe6", "#8b8a84", "#d97757", "#f2a582", "#1f3150",
+            "#ffffff", "#4fd6e8", "#b48cff", "#e8c468", "#4eba65", "#ff6b80", "#f472b6", "#7aa2f7"),
+        "Forest" to arrayOf("#12170f", "#1a2116", "#e2e4d0", "#9ea58a", "#8c9a4a", "#c9d38a", "#3a4a28",
+            "#f4f6e6", "#a8c47e", "#c4ab7c", "#d6b25a", "#73ac5c", "#c0663f", "#b38a5c", "#86a17c"),
+        "Halo Reach" to arrayOf("#081833", "#0d2244", "#dce9ff", "#8ba6d3", "#38ccff", "#a2eaff", "#1b3f78",
+            "#ffffff", "#5ae2ff", "#bcaaff", "#d3c6ff", "#5ff0d2", "#ff74ad", "#c9a0ff", "#71a9ff"),
+        "PlayStation" to arrayOf("#05070f", "#0b1020", "#dfe6f5", "#8793b0", "#4f8dff", "#a9c8ff", "#1c2f5e",
+            "#ffffff", "#8fc4f2", "#b3a7e8", "#c9d2e6", "#40e2a0", "#ff6666", "#ff8df4", "#6f9dff"),
+        "Demon's Souls" to arrayOf("#0b0a08", "#13110d", "#e2d5b5", "#9d8d6b", "#d1a42b", "#f2d170", "#3b301d",
+            "#fff4d6", "#c8a36a", "#a98b5b", "#e8c048", "#a9a157", "#b4463a", "#cb8b48", "#8e7c5d"),
+        "Bloodborne" to arrayOf("#070506", "#100b0c", "#e6dcd6", "#9a8a86", "#b3122e", "#e0475f", "#4a0f19",
+            "#ffe9ec", "#c7a49a", "#9b6b7a", "#c99a5b", "#8a9a6a", "#d0213e", "#a8324a", "#7d6a8f"),
+        "Bodycam" to arrayOf("#2a2c2b", "#323533", "#c9ccc5", "#8a8f88", "#a3a88f", "#d1d4bf", "#4b5049",
+            "#f0f2ea", "#9aa7a6", "#a39a8c", "#b8b08a", "#8f9c7c", "#a87468", "#9e8a80", "#8495a0"),
+        "Matrix" to arrayOf("#000000", "#020902", "#00e83c", "#00a12a", "#00ff41", "#b4ffc4", "#063d14",
+            "#b4ffc4", "#00e83c", "#00e83c", "#00ff41", "#00ff41", "#00e83c", "#00e83c", "#00e83c"),
+        "Windows Classic" to arrayOf("#c0c0c0", "#d4d0c8", "#000000", "#404040", "#000080", "#0000c0", "#000080",
+            "#ffffff", "#000000", "#000000", "#000000", "#006400", "#a00000", "#800080", "#000080"),
+    )
+
+    /** The colours each theme shows as swatches in the theme list. */
+    fun swatches(name: String): IntArray {
+        val b = THEME_BASE[name] ?: return IntArray(0)
+        return intArrayOf(c(b[0]), c(b[1]), c(b[2]), c(b[4]), c(b[6]), c(b[8]), c(b[9]))
+    }
+
+    private fun blend(a: Int, b: Int, t: Float): Int {
+        fun ch(sh: Int) = (((a shr sh) and 255) + (((b shr sh) and 255) - ((a shr sh) and 255)) * t).roundToInt()
+        return Color.rgb(ch(16), ch(8), ch(0))
+    }
+
+    fun apply(theme: String) {
+        val n = if (theme in THEME_BASE) theme else DEFAULT_THEME
+        val b = THEME_BASE.getValue(n).map { c(it) }
+        name = n
+        if (n == "Claude") {         // Claude keeps its handmade palette, like the desktop
+            bg = c("#141413"); panel = c("#1c1c1a"); line = c("#2e2e2b"); fg = c("#ecebe6")
+            white = c("#ffffff"); dim = c("#8b8a84"); faint = c("#5a5954"); claude = c("#d97757")
+            claudeHi = c("#f2a582"); green = c("#4eba65"); cyan = c("#4fd6e8"); blue = c("#7aa2f7")
+            purple = c("#b48cff"); pink = c("#f472b6"); yellow = c("#e8c468"); red = c("#ff6b80")
+            curBg = c("#1f3150"); playBg = c("#2b1d17"); barBg = c("#2a2a27"); btn = c("#262624")
+        } else {
+            bg = b[0]; panel = b[1]; fg = b[2]; dim = b[3]; claude = b[4]; claudeHi = b[5]; curBg = b[6]
+            white = b[7]; cyan = b[8]; purple = b[9]; yellow = b[10]; green = b[11]; red = b[12]
+            pink = b[13]; blue = b[14]
+            line = blend(bg, fg, .13f); faint = blend(bg, fg, .36f); playBg = blend(bg, claude, .15f)
+            barBg = blend(bg, fg, .09f); btn = blend(bg, fg, .08f)
+        }
+        stops = intArrayOf(claude, pink, purple, blue)
+    }
+
+    /** On a background picture the faintest text is lifted to "dim" (desktop rule). */
+    fun pictured() {
+        faint = dim
+    }
 
     fun gradient(t: Float): Int {
         val x = t.coerceIn(0f, 1f) * (stops.size - 1)
         val i = min(x.toInt(), stops.size - 2)
-        val f = x - i
-        val a = stops[i]
-        val b = stops[i + 1]
-        fun ch(sh: Int): Int {
-            val p = (a shr sh) and 255
-            val q = (b shr sh) and 255
-            return (p + (q - p) * f).roundToInt()
-        }
-        return Color.rgb(ch(16), ch(8), ch(0))
+        return blend(stops[i], stops[i + 1], x - i)
+    }
+
+    /** True for light themes (Windows Classic): the status bar icons turn dark. */
+    fun light(): Boolean {
+        val r = Color.red(bg); val g = Color.green(bg); val b = Color.blue(bg)
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b > 140
     }
 }
 
@@ -74,6 +133,7 @@ object Glyph {
     val sep = pick("│", "|")         // │
     val dot = pick("·", "-")         // ·
     val ell = pick("…", "...")       // …
+    val yt = pick("►", ">")          // ►
 }
 
 /** Builder for multi-coloured text, like the desktop RichLine parts. */

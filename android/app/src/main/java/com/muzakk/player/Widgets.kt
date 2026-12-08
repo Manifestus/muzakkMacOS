@@ -199,3 +199,46 @@ class CtlButton(ctx: Context, private val kind: Int) : View(ctx) {
         if (!path.isEmpty) cv.drawPath(path, p)
     }
 }
+
+/** The microphone of the command bar (voice search), drawn as shapes. */
+class MicButton(ctx: Context) : View(ctx) {
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    var listening = false
+        set(v) { if (field != v) { field = v; invalidate() } }
+
+    init {
+        isClickable = true
+        isFocusable = true
+        contentDescription = "Voice search"
+    }
+
+    override fun drawableStateChanged() {
+        super.drawableStateChanged()
+        invalidate()
+    }
+
+    override fun onDraw(cv: Canvas) {
+        val cx = width / 2f
+        val cy = height / 2f
+        val m = min(width, height).toFloat()
+        if (isPressed || listening) {
+            p.style = Paint.Style.FILL
+            p.color = if (listening) Pal.claude else Pal.curBg
+            cv.drawCircle(cx, cy, m * 0.44f, p)
+        }
+        val col = if (listening) Pal.bg else Pal.claude
+        val w = m * 0.16f
+        val top = cy - m * 0.26f
+        val bot = cy + m * 0.04f
+        p.color = col
+        p.style = Paint.Style.FILL
+        cv.drawRoundRect(cx - w, top, cx + w, bot, w, w, p)              // capsule
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = m * 0.055f
+        p.strokeCap = Paint.Cap.ROUND
+        val r = m * 0.22f
+        cv.drawArc(cx - r, cy - r - m * 0.06f, cx + r, cy + r - m * 0.06f, 20f, 140f, false, p)   // holder
+        cv.drawLine(cx, cy + r - m * 0.06f, cx, cy + m * 0.26f, p)       // stem
+        cv.drawLine(cx - m * 0.12f, cy + m * 0.26f, cx + m * 0.12f, cy + m * 0.26f, p)            // base
+    }
+}

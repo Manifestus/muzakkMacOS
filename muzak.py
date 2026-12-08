@@ -34,6 +34,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -59,7 +60,7 @@ except ImportError:
     Image = ImageTk = None
 
 APP_NAME = "Muzakk Player"
-__version__ = "3.3.0"
+__version__ = "3.4.0"
 EXTENSIONS = {".mp3", ".flac", ".wav"}
 ALL_ARTISTS = "\u0000all"
 YT_HISTORY = "\u0000yt"         # side-tree ids; playlists are "p\x01<name>"
@@ -89,7 +90,7 @@ SETTINGS_FILE = DATA_DIR / "settings.json"
 HISTORY_FILE = DATA_DIR / "youtube_history.json"
 PLAYLISTS_FILE = DATA_DIR / "playlists.json"
 DOWNLOADS_FILE = DATA_DIR / "downloads.json"   # YouTube songs saved to disk (test builds)
-PRESETS_FILE = DATA_DIR / "presets.json"       # 3.3: speed/reverb/pitch/echo saved per song
+PRESETS_FILE = DATA_DIR / "presets.json"       # 3.3: speed/reverb/pitch/... saved per song
 ANALYSIS_FILE = DATA_DIR / "analysis.json"     # 3.3: tempo / key per song (experimental features)
 # bundled resources (PyInstaller unpacks to _MEIPASS; otherwise next to this file)
 RES_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
@@ -340,8 +341,15 @@ COLOR_OPTS = ("background", "foreground", "activebackground", "activeforeground"
               "readonlybackground")
 
 
-def recolor(w, remap):
-    """Swap colours on a widget tree: every option/tag/item value found in remap."""
+def recolor(w, remap, scope=False):
+    """Swap colours on a widget tree: every option/tag/item value found in remap.
+    A part with its own palette (own_palette) is only recoloured when the walk
+    starts there."""
+    pal = getattr(w, "_pal", None)
+    if scope is False:
+        scope = pal
+    elif pal is not scope:
+        return
     try:
         keys = set(w.keys())
     except (tk.TclError, AttributeError):
@@ -373,7 +381,7 @@ def recolor(w, remap):
                 except tk.TclError:
                     pass
     for ch in w.winfo_children():
-        recolor(ch, remap)
+        recolor(ch, remap, scope)
 
 
 def set_palette(new):
@@ -386,6 +394,58 @@ def set_palette(new):
     C.update(new)
     GRADIENT[:] = [C["claude"], C["pink"], C["purple"], C["blue"]]
     return remap
+
+
+class use_palette:
+    """3.4: draw with another palette for a moment (the theme editor's preview has
+    its own draft palette while the app keeps its theme). `pal` is a full palette
+    dict; "_solid_sel" in it stands for THEME_STATE's solid selection."""
+    _active = None
+
+    def __init__(self, pal):
+        self.pal = pal
+
+    def __enter__(self):
+        self.prev = None
+        if self.pal is None or use_palette._active is self.pal:
+            return self
+        self.prev = (dict(C), list(GRADIENT), THEME_STATE["solid_sel"], use_palette._active)
+        C.update({k: v for k, v in self.pal.items() if not k.startswith("_")})
+        GRADIENT[:] = [C["claude"], C["pink"], C["purple"], C["blue"]]
+        THEME_STATE["solid_sel"] = bool(self.pal.get("_solid_sel"))
+        use_palette._active = self.pal
+        return self
+
+    def __exit__(self, *exc):
+        if self.prev is not None:
+            c, g, solid, active = self.prev
+            C.clear()
+            C.update(c)
+            GRADIENT[:] = g
+            THEME_STATE["solid_sel"] = solid
+            use_palette._active = active
+        return False
+
+
+def paletted(fn):
+    """Run a drawing method with the widget's own palette (`_pal`), if it has one."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrap(self, *a, **k):
+        pal = getattr(self, "_pal", None)
+        if pal is None:
+            return fn(self, *a, **k)
+        with use_palette(pal):
+            return fn(self, *a, **k)
+    return wrap
+
+
+def own_palette(w, pal):
+    """Give a widget tree its own palette (see use_palette); recolor() skips it."""
+    w._pal = pal
+    for ch in w.winfo_children():
+        own_palette(ch, pal)
 
 
 # --------------------------------------------------------------------------- #
@@ -833,6 +893,81 @@ class YouTube:
 
 
 # --------------------------------------------------------------------------- #
+# Muzakk updates (3.4): Settings > Check for updates looks at the GitHub repo's
+# newest release and picks the installer for this system (Setup .exe on Windows,
+# .pkg.tar.zst on Linux). With no release published yet it reads the version in
+# muzak.py on the main branch, so a newer source version is still reported.
+# --------------------------------------------------------------------------- #
+UPDATE_REPO = "UncleZaly/muzakk"
+UPDATE_REPO_URL = f"https://github.com/{UPDATE_REPO}"
+
+
+def version_tuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", str(v))[:4]) or (0,)
+
+
+def _get_json(url, timeout=20):
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": "muzakk-player",
+                                               "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def latest_release():
+    """{"version", "page", "asset": {"name", "url", "size"} or None}. Blocks."""
+    import urllib.error
+    import urllib.request
+    try:
+        rels = _get_json(f"https://api.github.com/repos/{UPDATE_REPO}/releases?per_page=10")
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+        rels = []
+    rels = [r for r in rels if isinstance(r, dict) and not r.get("draft")]
+    if rels:
+        rel = max(rels, key=lambda r: version_tuple(r.get("tag_name", "")))
+        want = ((lambda n: n.endswith(".exe")) if sys.platform == "win32" else
+                (lambda n: n.endswith(".pkg.tar.zst") and ("x86_64" in n or "-any" in n)))
+        asset = next(({"name": a["name"], "url": a["browser_download_url"],
+                       "size": a.get("size") or 0}
+                      for a in rel.get("assets") or [] if want(a.get("name", "").lower())), None)
+        return {"version": ".".join(map(str, version_tuple(rel.get("tag_name", "")))),
+                "page": rel.get("html_url") or UPDATE_REPO_URL, "asset": asset}
+    req = urllib.request.Request(
+        f"https://raw.githubusercontent.com/{UPDATE_REPO}/main/muzak.py",
+        headers={"User-Agent": "muzakk-player"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        text = r.read(64 * 1024).decode("utf-8", "replace")
+    m = re.search(r'^__version__\s*=\s*"([^"]+)"', text, re.M)
+    return {"version": m.group(1) if m else None, "page": UPDATE_REPO_URL, "asset": None}
+
+
+def download_file(url, target, progress=None):
+    """Download url to target (via a .part file); progress(fraction). Blocks."""
+    import urllib.request
+    target = Path(target)
+    tmp = target.with_name(target.name + ".part")
+    req = urllib.request.Request(url, headers={"User-Agent": "muzakk-player"})
+    with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
+        total = int(r.headers.get("Content-Length") or 0)
+        got, last = 0, 0.0
+        while True:
+            chunk = r.read(256 * 1024)
+            if not chunk:
+                break
+            f.write(chunk)
+            got += len(chunk)
+            if progress and total and got / total - last >= 0.01:
+                last = got / total
+                progress(last)
+    os.replace(tmp, target)
+    if progress:
+        progress(1.0)
+    return target
+
+
+# --------------------------------------------------------------------------- #
 # Downloads and the "Muzakk Files" folder - PRIVATE TEST BUILDS ONLY
 #
 # Release builds are streaming-only. Saving YouTube audio and moving files into
@@ -842,7 +977,7 @@ class YouTube:
 # when there is no album (the usual case for YouTube downloads).
 # --------------------------------------------------------------------------- #
 DOWNLOADS = (RES_DIR / "DOWNLOADS_ENABLED").exists() or os.environ.get("MUZAKK_DOWNLOADS") == "1"
-BUILD_TAG = "3.3" if DOWNLOADS else ""
+BUILD_TAG = "3.4" if DOWNLOADS else ""
 MUZAKK_DIRNAME = "Muzakk Files"
 _BAD_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
@@ -982,12 +1117,15 @@ class Engine:
         self.reverb = 0.0               # 0 - 2.0 (0 - 200 %)
         self._rv = None                 # Reverb, built for the current sample rate
         self.pitch = 0.0                # -12 .. +12 semitones, tempo unchanged (3.3)
-        self.echo = 0.0                 # 0 - 1 (0 - 100 %) (3.3)
+        self.bass = 0.0                 # -12 .. +12 dB low shelf (3.4)
+        self.treble = 0.0               # -12 .. +12 dB high shelf (3.4)
         self.karaoke = False            # experimental: vocal remover (3.3)
         self.orbit = False              # experimental: 8D audio (3.3)
         self.orbit_period = 10.0        # seconds per circle
         self.mix = None                 # experimental: BPM-matched crossfade plan (3.3)
-        self._ps = self._echo = self._kar = self._orb = None
+        self._ps = self._eq = self._kar = self._orb = None
+        self._vis = np.zeros((4096, 2), dtype="float32")   # what was played last (visualizers)
+        self._vis_at = 0
         self._carry = np.zeros((0, 2), dtype="float32")   # source frames read but not yet used
         self._frac = 0.0                # fractional read position into _carry
         self._held = 0
@@ -1106,7 +1244,7 @@ class Engine:
                                           blocksize=2048, callback=self._callback)
             self._rv = Reverb(self.sr)              # build it here, not in the audio thread
             self._rv._prepare(2048)
-            self._ps, self._echo = PitchShift(self.sr), Echo(self.sr)
+            self._ps, self._eq = PitchShift(self.sr), ShelfEQ(self.sr)
             self._kar, self._orb = Karaoke(self.sr), Orbit(self.sr, self.orbit_period)
         self._reset_resampler()
         _, frame, blocks = self._open(path, int(max(0.0, start) * rate))
@@ -1182,8 +1320,11 @@ class Engine:
     def set_pitch(self, v):
         self.pitch = max(-12.0, min(12.0, v))
 
-    def set_echo(self, v):
-        self.echo = max(0.0, min(1.0, v))
+    def set_bass(self, v):
+        self.bass = max(-12.0, min(12.0, v))
+
+    def set_treble(self, v):
+        self.treble = max(-12.0, min(12.0, v))
 
     def _reset_resampler(self):
         self._carry = np.zeros((0, 2), dtype="float32")
@@ -1381,7 +1522,7 @@ class Engine:
         out[n_out:] = 0                 # end of the track inside this block
         if n_out:
             self.started = True
-        # 3.3: pitch (tempo kept), echo, and the experimental karaoke / 8D.
+        # 3.3: pitch (tempo kept) and the experimental karaoke / 8D; 3.4: bass / treble.
         o = out[:frames]
         if self.pitch and self._ps is not None:
             self._ps.process(o, self.pitch)
@@ -1389,13 +1530,14 @@ class Engine:
             self._ps.reset()
         if self.karaoke and self._kar is not None:
             self._kar.process(o)
-        if self.echo > 0 and self._echo is not None:
-            self._echo.process(o, self.echo)
-        elif self._echo is not None and self.echo == 0 and self._echo.line.any():
-            self._echo.reset()
+        eq = (self.bass or self.treble) and self._eq is not None
+        if eq:
+            self._eq.process(o, self.bass, self.treble)
+        elif self._eq is not None and self._eq.active:
+            self._eq.reset()
         if self.orbit and self._orb is not None:
             self._orb.process(o)
-        if self.echo or self.karaoke or self.orbit:
+        if eq or self.karaoke or self.orbit:
             np.clip(o, -1.0, 1.0, out=o)
         # Reverb: convolve with a synthetic room, mixed in on top of the dry signal.
         amt = max(self.reverb, 0.35) if self.orbit else self.reverb
@@ -1407,7 +1549,27 @@ class Engine:
             np.clip(out, -1.0, 1.0, out=out)
         elif self._rv is not None:
             self._rv.reset()
+        self._vis_put(out[:frames])
         out[:frames] *= self.volume
+
+    def _vis_put(self, x):
+        n, size = len(x), len(self._vis)
+        if n >= size:
+            self._vis[:] = x[-size:]
+            self._vis_at = 0
+            return
+        a = self._vis_at
+        k = min(n, size - a)
+        self._vis[a:a + k] = x[:k]
+        self._vis[:n - k] = x[k:]
+        self._vis_at = (a + n) % size
+
+    def vis_frames(self):
+        """The last 4096 frames sent to the speakers (before volume), oldest first;
+        silence while paused or stopped."""
+        if not self.playing or self.paused:
+            return np.zeros_like(self._vis)
+        return np.roll(self._vis, -self._vis_at, axis=0)
 
 
 class DeviceWatch:
@@ -2215,24 +2377,68 @@ class PitchShift:
         x[:] = out
 
 
-class Echo:
-    """Feedback delay (3.3): repeats every `delay` seconds, each one quieter."""
+class ShelfEQ:
+    """Bass and treble (3.4): a low shelf around 120 Hz and a high shelf around
+    6 kHz, -12 .. +12 dB each. Built as one minimum-phase FIR (no added latency, so
+    turning it on or off doesn't shift the music) and run with FFT overlap-add."""
 
-    def __init__(self, sr, delay=0.32, feedback=0.42):
-        self.d = int(sr * delay)
-        self.fb = feedback
-        self.line = np.zeros((self.d, 2), "float32")
+    TAPS = 2048
+
+    def __init__(self, sr, lo=120.0, hi=6000.0):
+        self.sr, self.lo, self.hi = sr, lo, hi
+        self.key = None
+        self.h = None
+        self.size = 0
+        self.H = None
+        self.tail = None
+        self.active = False
+
+    def response_db(self, f, bass, treble):
+        f = np.maximum(f, 1e-3)
+        return bass / (1 + (f / self.lo) ** 2) + treble / (1 + (self.hi / f) ** 2)
+
+    def _design(self, bass, treble):
+        n = 16384
+        f = np.fft.rfftfreq(n, 1 / self.sr)
+        logmag = self.response_db(f, bass, treble) * (np.log(10) / 20)
+        cep = np.fft.irfft(logmag, n)
+        fold = np.zeros(n)
+        fold[0] = 1
+        fold[1:n // 2] = 2
+        fold[n // 2] = 1
+        h = np.fft.irfft(np.exp(np.fft.rfft(cep * fold)), n)[:self.TAPS]
+        fade = 256
+        h[-fade:] *= 0.5 + 0.5 * np.cos(np.linspace(0, np.pi, fade))
+        return h
+
+    def _prepare(self, frames, bass, treble):
+        key = (round(bass, 2), round(treble, 2))
+        size = 1 << (frames + self.TAPS - 1).bit_length()
+        if key != self.key or size != self.size:
+            if size != self.size:
+                old = self.tail
+                self.tail = np.zeros((size, 2), dtype="float32")
+                if old is not None:
+                    k = min(len(old), size)
+                    self.tail[:k] = old[:k]
+            self.key, self.size = key, size
+            self.h = self._design(bass, treble)
+            self.H = np.fft.rfft(self.h, size)[:, None]
 
     def reset(self):
-        self.line.fill(0)
+        if self.tail is not None:
+            self.tail.fill(0)
+        self.active = False
 
-    def process(self, x, amount):
-        for a in range(0, len(x), self.d):          # blocks are shorter than the delay
-            seg = x[a:a + self.d]
-            k = len(seg)
-            late = self.line[:k].copy()
-            self.line = np.concatenate([self.line[k:], seg + self.fb * late])
-            seg += late * amount
+    def process(self, x, bass, treble):
+        n = len(x)
+        self._prepare(n, bass, treble)
+        self.active = True
+        y = np.fft.irfft(np.fft.rfft(x, self.size, axis=0) * self.H, self.size, axis=0)
+        self.tail += y.astype("float32")
+        x[:] = self.tail[:n]
+        self.tail[:-n] = self.tail[n:]
+        self.tail[-n:] = 0
 
 
 class Feed:
@@ -2408,6 +2614,7 @@ class Backdrop:
         for u in self.users:
             u._bd_place()
 
+    @paletted
     def fit(self):
         """Scale the picture to cover the window, mix it with the theme colour."""
         self._fit_job = None
@@ -2531,6 +2738,7 @@ class BackLabel(Backed, tk.Canvas):
         return super().configure(cnf, **kw)
     config = configure
 
+    @paletted
     def _render(self):
         self.delete("t")
         w, h = self.winfo_width(), self.winfo_height()
@@ -2595,6 +2803,7 @@ class RichLine(Backed, tk.Canvas):
         self._last = parts
         self._render()
 
+    @paletted
     def _render(self):
         self.delete("t")
         self._spans = []
@@ -2767,6 +2976,7 @@ class LogView(Backed, tk.Canvas):
     def _render(self):
         self._schedule()
 
+    @paletted
     def _draw(self):
         self._job = None
         self.delete("t")
@@ -2998,6 +3208,7 @@ class SideTree(Backed, tk.Canvas):
     def _render(self):
         self._schedule()
 
+    @paletted
     def _draw(self):
         self._job = None
         tk.Canvas.delete(self, "t")     # (self.delete is the Treeview call)
@@ -3063,6 +3274,7 @@ class SeekBar(Backed, tk.Canvas):
         self.fraction = frac
         self.redraw()
 
+    @paletted
     def redraw(self, full=False):
         w, h = self.winfo_width(), self.winfo_height()
         step = self.SEG + self.GAP
@@ -3212,6 +3424,7 @@ class TrackList(tk.Frame):
         if self._job is None:
             self._job = self.after_idle(self._draw)
 
+    @paletted
     def _draw(self):
         self._job = None
         cv = self.canvas
@@ -3396,6 +3609,7 @@ class TrackList(tk.Frame):
         return self.selected_paths()
 
     # drag rows (onto a playlist in the side tree)
+    @paletted
     def _motion(self, e):
         if not self._press or not 0 <= self._press[0] < len(self.rows):
             return "break"
@@ -5150,8 +5364,31 @@ class PlayerPreview:
         ("Low Tide", "Ozone Kids", "Weather", 2, 240, "local"),
     ]
 
-    def __init__(self, app, parent, width, height):
+    def __init__(self, app, parent, width, height, pal=None):
         self.app = app
+        # 3.4: the preview has its own palette (the theme being edited); the app keeps
+        # its theme until the editor's Apply
+        self.pal = pal if pal is not None else dict(C)
+        self.image, self.dim = None, None       # its own picture (None: the app's)
+        with use_palette(self.pal):
+            self._build(parent, width, height)
+        own_palette(self.frame, self.pal)
+        self.bd._pal = self.pal
+        self.refresh()
+
+    def set_palette(self, new):
+        """Show another palette (a full one, from derive_palette)."""
+        new = uniquify(new)
+        remap = {}
+        for k, v in self.pal.items():
+            if k in new and not k.startswith("_") and v.lower() != new[k]:
+                remap.setdefault(v.lower(), new[k])
+        self.pal.update(new)
+        recolor(self.frame, remap)
+        self.refresh()
+
+    def _build(self, parent, width, height):
+        app = self.app
         f = self.frame = tk.Frame(parent, width=width, height=height, bg=C["bg"],
                                   highlightthickness=1, highlightbackground=C["line"])
         f.pack_propagate(False)
@@ -5242,7 +5479,6 @@ class PlayerPreview:
             app._sized(area, wd, off)
         for u in self.bd.users:
             u.bind("<Configure>", lambda e: self._replace(), add="+")
-        self.refresh()
 
     def _fill_tree(self):
         t = self.tree
@@ -5274,11 +5510,18 @@ class PlayerPreview:
             self.bd.place()
 
     def refresh(self):
-        """Draw everything again in the current colours and picture."""
-        app = self.app
+        """Draw everything again in the preview's colours and picture."""
         if not self.frame.winfo_exists():
             return
-        self.bd.set(app._bg_loaded[1], 1 - app.bg_dim)
+        with use_palette(self.pal):
+            self._refresh()
+
+    def _refresh(self):
+        app = self.app
+        if self.dim is None:
+            self.bd.set(app._bg_loaded[1], 1 - app.bg_dim)
+        else:
+            self.bd.set(self.image, 1 - self.dim)
         app._tree_tags(self.tree)
         self.tree._schedule()
         tl = self.tracklist
@@ -5318,6 +5561,7 @@ class ThemeDesigner:
         self.app = app
         cur = app.custom_base or {k: C[k] for k, _ in THEME_ROLES}
         self.base = {k: cur.get(k, C[k]) for k, _ in THEME_ROLES}
+        self.applied = None if app.theme != "Custom" else dict(self.base)
         self.role = "bg"
         self._apply_job = None
         w = self.win = tk.Frame(app, bg=C["bg"])
@@ -5326,8 +5570,8 @@ class ThemeDesigner:
         body = tk.Frame(w, bg=C["bg"], padx=24, pady=16)
         body.pack(side="top", fill="both", expand=True)
         tk.Label(body, text="Pick a colour on the left, then choose its new colour in the "
-                            "middle. The whole app follows as you go, and the preview on the "
-                            "right shows the player.", font=(MONO, 10),
+                            "middle. The preview on the right follows as you go; the player keeps "
+                            "its theme until you press Apply theme.", font=(MONO, 10),
                  fg=C["dim"], bg=C["bg"], wraplength=1400, justify="left").grid(
             row=0, column=0, columnspan=4, sticky="w", pady=(0, 14))
 
@@ -5427,8 +5671,18 @@ class ThemeDesigner:
         heading(pv, "PREVIEW", "bg").pack(anchor="w")
         tk.Label(pv, text="how the player will look (made-up songs)", font=(MONO, 9),
                  fg=C["dim"], bg=C["bg"], justify="left").pack(anchor="w", pady=(2, 6))
-        self.player_preview = PlayerPreview(app, pv, 660, 600)   # the least it takes
-        self.player_preview.frame.pack(anchor="nw", fill="both", expand=True)
+        self.player_preview = PlayerPreview(app, pv, 660, 600,     # the least it takes
+                                            derive_palette(self.base))
+        pp = self.player_preview
+        path = app.background_path("Custom")       # the picture the Custom theme would get
+        if path and Image is not None:
+            try:
+                pp.image = Image.open(path).convert("RGB")
+                pp.image.thumbnail((BG_MAX_SIDE, BG_MAX_SIDE))
+            except Exception:
+                pp.image = None
+        pp.dim = app.bg_dims.get("Custom", BG_DIM)
+        pp.frame.pack(anchor="nw", fill="both", expand=True)
 
         btns = tk.Frame(body, bg=C["bg"])
         btns.grid(row=2, column=0, columnspan=2, sticky="nw", pady=(18, 0))
@@ -5437,9 +5691,10 @@ class ThemeDesigner:
         for i, name in enumerate(THEME_BASE):
             app.flat_button(btns, name, lambda n=name: self.load_base(n), size=9).grid(
                 row=i // 5, column=1 + i % 5, sticky="we", padx=(6, 0), pady=(0, 6))
+        self.apply_btn = app.flat_button(btns, "Apply theme", self.apply, "green", size=10)
+        self.apply_btn.grid(row=9, column=0, columnspan=6, sticky="w", pady=(14, 0))
         self.pick_role("bg")
         self._commit(now=True)
-        self.player_preview.refresh()
 
     # font sizes
     def _size_button(self, parent, text, cmd):
@@ -5562,35 +5817,674 @@ class ThemeDesigner:
         self._commit(now=True)
 
     def _commit(self, now=False):
-        """Apply to the whole app (debounced while dragging)."""
+        """Show the colours in the preview only (debounced while dragging)."""
         if self._apply_job:
             self.win.after_cancel(self._apply_job)
             self._apply_job = None
         if now:
-            self.app.apply_theme("Custom", dict(self.base))
-            if self.win.winfo_exists():
-                for k, (row, sw, lab, hexl) in self.rows.items():
-                    sw.configure(bg=self.base[k])
-                    hexl.configure(text=self.base[k])
-                self.pick_role(self.role)
-                self.hue.itemconfigure(self._hue_mark, outline="#ffffff")
+            self.player_preview.set_palette(derive_palette(self.base))
+            self._show_pending()
         else:
-            self._apply_job = self.win.after(180, lambda: self._commit(now=True))
+            self._apply_job = self.win.after(120, lambda: self._commit(now=True))
+
+    def _pending(self):
+        return self.applied != {k: v.lower() for k, v in self.base.items()}
+
+    def _show_pending(self):
+        if self.win.winfo_exists():
+            self.apply_btn.configure(text="Apply theme" if self._pending() else "Applied",
+                                     fg=C["green"] if self._pending() else C["dim"])
+
+    def apply(self):
+        """Make the edited colours the player's theme (Custom)."""
+        if self._apply_job:
+            self._commit(now=True)
+        self.applied = {k: v.lower() for k, v in self.base.items()}
+        self.app.apply_theme("Custom", dict(self.base))
+        if self.win.winfo_exists():
+            self.pick_role(self.role)
+            self._show_pending()
 
     def close(self):
-        """Go Back to Muzakk Player."""
+        """Go Back to Muzakk Player (asks about colours that were not applied)."""
         if self._apply_job:
-            self.win.after_cancel(self._apply_job)
-            self._apply_job = None
-            self.app.apply_theme("Custom", dict(self.base))
+            self._commit(now=True)
+        if self._pending():
+            if self.app.ask_yes_no("Theme editor", "Your colour changes are only in the "
+                                   "preview. Apply them to the player?",
+                                   yes="Apply theme", no="Discard"):
+                self.apply()
         self.app.show_page("player")
         self.win.destroy()
         self.app.designer = None
 
 
 # --------------------------------------------------------------------------- #
+# Visualizers (3.4): a page in the window, or full screen, in the spirit of the
+# XP-era media players: a black stage, the visualizer's name and the song fading
+# in at the top, arrows to flip through them. The Engine keeps the last 4096
+# frames it played (Engine.vis_frames); every frame the page turns them into a
+# spectrum, levels and a beat pulse (VisData) and one of the VIS classes draws
+# with plain Canvas items (no pixel pushing, so full screen stays smooth).
+# --------------------------------------------------------------------------- #
+def _hsv_hex(h, s=1.0, v=1.0):
+    import colorsys
+    r, g, b = colorsys.hsv_to_rgb(h % 1.0, max(0, min(1, s)), max(0, min(1, v)))
+    return "#%02x%02x%02x" % (int(r * 255), int(g * 255), int(b * 255))
+
+
+def _mix_hex(c1, c2, t):
+    t = max(0.0, min(1.0, t))
+    a = [int(c1[k:k + 2], 16) for k in (1, 3, 5)]
+    b = [int(c2[k:k + 2], 16) for k in (1, 3, 5)]
+    return "#%02x%02x%02x" % tuple(round(x + (y - x) * t) for x, y in zip(a, b))
+
+
+class VisData:
+    """What the visualizers draw from, refreshed once per frame."""
+    BANDS = 64
+
+    def __init__(self):
+        self.wave = np.zeros((1024, 2), "float32")
+        self.spec = np.zeros(self.BANDS)
+        self.bass = self.mid = self.treble = self.level = 0.0
+        self.beat = False
+        self.pulse = 0.0                 # 1 on a beat, fades out
+        self.t = 0.0
+        self.frame = 0
+        self._avg = 0.0
+        self._last_beat = 0.0
+        self._gain = 1.0
+        self._edges = None
+        self.win = np.hanning(2048).astype("float32")
+
+    def update(self, frames, sr, dt):
+        self.t += dt
+        self.frame += 1
+        mono = frames.mean(axis=1)
+        self.wave = frames[-1024:]
+        mag = np.abs(np.fft.rfft(mono[-2048:] * self.win))
+        if self._edges is None or self._edges[0] != sr:
+            f = np.fft.rfftfreq(2048, 1 / sr)
+            edges = np.geomspace(35, min(16000, sr / 2 - 1), self.BANDS + 1)
+            idx = np.searchsorted(f, edges)
+            idx = np.maximum(idx, np.arange(len(idx)) + 1)        # at least one bin each
+            self._edges = (sr, np.minimum(idx, len(f) - 1))
+        idx = self._edges[1]
+        bands = np.array([mag[idx[i]:max(idx[i] + 1, idx[i + 1])].max()
+                          for i in range(self.BANDS)])
+        db = 20 * np.log10(bands + 1e-6)
+        v = np.clip((db + 10) / 55.0, 0, 1)                      # ~ -65 .. -10 dB
+        up = v > self.spec
+        self.spec = np.where(up, self.spec * 0.35 + v * 0.65, self.spec * 0.82 + v * 0.18)
+        q = self.BANDS // 8
+        self.bass = float(self.spec[:q].mean())
+        self.mid = float(self.spec[q:5 * q].mean())
+        self.treble = float(self.spec[5 * q:].mean())
+        rms = float(np.sqrt((mono[-1024:] ** 2).mean()))
+        self.level = min(1.0, rms * 3.0)
+        e = float((bands[:q] ** 2).sum())
+        self.beat = (e > self._avg * 1.6 and e > 1e-3 and self.t - self._last_beat > 0.18)
+        self._avg = self._avg * 0.92 + e * 0.08
+        if self.beat:
+            self._last_beat = self.t
+            self.pulse = 1.0
+        else:
+            self.pulse *= 0.86
+
+
+class Vis:
+    """One visualizer: build() makes its Canvas items for the stage size,
+    draw(d) moves and colours them every frame."""
+    name = ""
+
+    def __init__(self, cv, w, h):
+        self.cv, self.w, self.h = cv, w, h
+        self.rng = random.Random(7)
+        self.build()
+
+    def build(self):
+        pass
+
+    def draw(self, d):
+        pass
+
+
+class VisBars(Vis):
+    name = "Spectrum Bars"
+    N = 48
+
+    def build(self):
+        self.bars = [self.cv.create_rectangle(0, 0, 0, 0, width=0) for _ in range(self.N)]
+        self.caps = [self.cv.create_rectangle(0, 0, 0, 0, width=0, fill="#ffffff")
+                     for _ in range(self.N)]
+        self.refl = [self.cv.create_rectangle(0, 0, 0, 0, width=0) for _ in range(self.N)]
+        self.peak = np.zeros(self.N)
+
+    def draw(self, d):
+        w, h = self.w, self.h
+        base = h * 0.78
+        bw = w / self.N
+        vals = np.interp(np.linspace(0, VisData.BANDS - 1, self.N), np.arange(VisData.BANDS), d.spec)
+        self.peak = np.maximum(self.peak - 0.012, vals)
+        for i, v in enumerate(vals):
+            x0, x1 = i * bw + bw * 0.12, (i + 1) * bw - bw * 0.12
+            top = base - v * h * 0.7
+            col = _hsv_hex(0.33 - 0.33 * v, 0.9, 0.55 + 0.45 * v)
+            self.cv.coords(self.bars[i], x0, top, x1, base)
+            self.cv.itemconfigure(self.bars[i], fill=col)
+            pk = base - self.peak[i] * h * 0.7
+            self.cv.coords(self.caps[i], x0, pk - 4, x1, pk)
+            self.cv.coords(self.refl[i], x0, base + 3, x1, base + 3 + v * h * 0.16)
+            self.cv.itemconfigure(self.refl[i], fill=_mix_hex(col, "#000000", 0.72))
+
+
+class VisScope(Vis):
+    name = "Oscilloscope"
+
+    def build(self):
+        self.trails = [self.cv.create_line(0, 0, 1, 1, width=w_) for w_ in (6, 3, 2)]
+        self.hist = []
+
+    def draw(self, d):
+        w, h = self.w, self.h
+        y = d.wave[-512:].mean(axis=1)
+        xs = np.linspace(0, w, len(y))
+        ys = h / 2 - y * h * 0.42 * (1 + d.pulse * 0.5)
+        pts = np.column_stack([xs, ys]).ravel().tolist()
+        self.hist = ([pts] + self.hist)[:3]
+        hue = d.t * 0.05 + d.treble * 0.3
+        for k, item in enumerate(reversed(self.trails)):
+            p = self.hist[min(k, len(self.hist) - 1)]
+            self.cv.coords(item, *p)
+            self.cv.itemconfigure(item, fill=_hsv_hex(hue + k * 0.05, 0.8, 1.0 - k * 0.33))
+
+
+class VisAmbience(Vis):
+    name = "Ambience Swirl"
+    N = 28
+
+    def build(self):
+        self.dots = [[self.cv.create_oval(0, 0, 0, 0, width=0) for _ in range(self.N)]
+                     for _ in range(3)]
+        self.ang = 0.0
+
+    def draw(self, d):
+        w, h = self.w, self.h
+        cx, cy = w / 2, h / 2
+        self.ang += 0.02 + d.bass * 0.08 + d.pulse * 0.05
+        r0 = min(w, h) * 0.08
+        for layer in range(3):
+            a0 = self.ang - layer * 0.18
+            for i in range(self.N):
+                v = d.spec[(i * VisData.BANDS) // self.N]
+                a = a0 + i * (2 * math.pi / self.N) * (2 if layer == 1 else 1)
+                rad = r0 + min(w, h) * (0.12 + 0.3 * v + 0.05 * math.sin(d.t * 2 + i))
+                x, y = cx + math.cos(a) * rad, cy + math.sin(a * (1.0 + 0.2 * layer)) * rad * 0.8
+                s = 3 + v * 22 * (1 - layer * 0.3) + d.pulse * 8
+                item = self.dots[layer][i]
+                self.cv.coords(item, x - s, y - s, x + s, y + s)
+                self.cv.itemconfigure(item, fill=_hsv_hex(d.t * 0.03 + i / self.N * 0.5 + layer * 0.1,
+                                                          0.75, (1 - layer * 0.3) * (0.4 + 0.6 * v)))
+
+
+class VisTunnel(Vis):
+    name = "Warp Tunnel"
+    N = 18
+
+    def build(self):
+        self.rings = [self.cv.create_polygon(0, 0, 0, 0, fill="", width=2) for _ in range(self.N)]
+        self.z = 0.0
+
+    def draw(self, d):
+        w, h = self.w, self.h
+        self.z = (self.z + 0.01 + d.bass * 0.05 + d.pulse * 0.03) % 1.0
+        cx = w / 2 + math.sin(d.t * 0.7) * w * 0.08 * d.mid
+        cy = h / 2 + math.cos(d.t * 0.5) * h * 0.08 * d.mid
+        sides = 6
+        for i, item in enumerate(self.rings):
+            z = ((i / self.N) + self.z) % 1.0
+            r = (z ** 2.2) * max(w, h) * 0.9 + 4
+            rot = d.t * 0.4 + z * 2.0
+            pts = []
+            for k in range(sides):
+                a = rot + k * 2 * math.pi / sides
+                pts += [cx + math.cos(a) * r, cy + math.sin(a) * r]
+            self.cv.coords(item, *pts)
+            v = d.spec[int(z * (VisData.BANDS - 1))]
+            self.cv.itemconfigure(item, outline=_hsv_hex(0.55 + z * 0.4 + d.t * 0.02, 0.8,
+                                                         0.2 + 0.8 * z * (0.5 + 0.5 * v)),
+                                  width=1 + z * 4 + d.pulse * 3)
+
+
+class VisStars(Vis):
+    name = "Starfield"
+    N = 220
+
+    def build(self):
+        self.stars = [[self.rng.uniform(-1, 1), self.rng.uniform(-1, 1), self.rng.uniform(0.05, 1)]
+                      for _ in range(self.N)]
+        self.items = [self.cv.create_line(0, 0, 1, 1, fill="#ffffff") for _ in range(self.N)]
+        self.flash = self.cv.create_rectangle(0, 0, self.w, self.h, width=0, fill="")
+        self.cv.tag_lower(self.flash)
+
+    def draw(self, d):
+        w, h = self.w, self.h
+        cx, cy = w / 2, h / 2
+        sp = 0.006 + d.bass * 0.04 + d.pulse * 0.03
+        for s, item in zip(self.stars, self.items):
+            oz = s[2]
+            s[2] -= sp
+            if s[2] <= 0.02:
+                s[0], s[1], s[2] = self.rng.uniform(-1, 1), self.rng.uniform(-1, 1), 1.0
+                oz = s[2]
+            x0, y0 = cx + s[0] / oz * cx * 0.5, cy + s[1] / oz * cy * 0.5
+            x1, y1 = cx + s[0] / s[2] * cx * 0.5, cy + s[1] / s[2] * cy * 0.5
+            b = 1 - s[2]
+            self.cv.coords(item, x0, y0, x1, y1)
+            self.cv.itemconfigure(item, width=1 + b * 3,
+                                  fill=_hsv_hex(0.6 - d.treble * 0.5, 0.3 + d.pulse * 0.4, 0.3 + 0.7 * b))
+        self.cv.itemconfigure(self.flash, fill=_mix_hex("#000000", "#1a2a55", d.pulse * 0.8)
+                              if d.pulse > 0.1 else "")
+
+
+class VisRadial(Vis):
+    name = "Radial Spectrum"
+    N = 96
+
+    def build(self):
+        self.core = self.cv.create_oval(0, 0, 0, 0, width=3)
+        self.lines = [self.cv.create_line(0, 0, 1, 1, width=3, capstyle="round")
+                      for _ in range(self.N)]
+
+    def draw(self, d):
+        w, h = self.w, self.h
+        cx, cy = w / 2, h / 2
+        m = min(w, h)
+        r0 = m * (0.13 + 0.06 * d.bass + 0.03 * d.pulse)
+        self.cv.coords(self.core, cx - r0, cy - r0, cx + r0, cy + r0)
+        self.cv.itemconfigure(self.core, outline=_hsv_hex(d.t * 0.05, 0.6, 0.6 + 0.4 * d.pulse))
+        half = self.N // 2
+        for i, item in enumerate(self.lines):
+            k = i if i < half else self.N - 1 - i
+            v = d.spec[int(k / half * (VisData.BANDS - 1))]
+            a = d.t * 0.15 + i * 2 * math.pi / self.N
+            r1 = r0 + 4 + v * m * 0.32
+            self.cv.coords(item, cx + math.cos(a) * (r0 + 4), cy + math.sin(a) * (r0 + 4),
+                           cx + math.cos(a) * r1, cy + math.sin(a) * r1)
+            self.cv.itemconfigure(item, fill=_hsv_hex(d.t * 0.05 + k / half * 0.6, 0.85, 0.4 + 0.6 * v),
+                                  width=max(2, m / self.N * 1.6))
+
+
+class VisFire(Vis):
+    name = "Fire Waves"
+    COLS = ("#7a0d05", "#d83a0a", "#ff9a1f", "#fff070")
+
+    def build(self):
+        self.polys = [self.cv.create_polygon(0, 0, 0, 0, width=0, smooth=True, fill=c)
+                      for c in self.COLS]
+
+    def draw(self, d):
+        w, h = self.w, self.h
+        n = 40
+        vals = np.interp(np.linspace(0, VisData.BANDS - 1, n), np.arange(VisData.BANDS), d.spec)
+        full = np.concatenate([vals[::-1], vals])                   # mirrored around the middle
+        xs = np.linspace(0, w, len(full))
+        for k, item in enumerate(self.polys):
+            sc = (1.0 - k * 0.22) * (1 + d.pulse * 0.25)
+            wob = np.sin(xs / w * 12 + d.t * (3 + k)) * h * 0.015 * (k + 1)
+            top = h - (full * h * 0.75 * sc + h * 0.04) + wob
+            pts = [0, h] + np.column_stack([xs, top]).ravel().tolist() + [w, h]
+            self.cv.coords(item, *pts)
+
+
+class VisParticles(Vis):
+    name = "Particle Fountain"
+    N = 260
+
+    def build(self):
+        self.p = []
+        self.items = [self.cv.create_oval(-9, -9, -9, -9, width=0) for _ in range(self.N)]
+        self.free = list(range(self.N))
+
+    def draw(self, d):
+        w, h = self.w, self.h
+        emit = int(2 + d.level * 10 + (40 if d.beat else 0))
+        for _ in range(emit):
+            if not self.free:
+                break
+            i = self.free.pop()
+            a = -math.pi / 2 + self.rng.uniform(-0.6, 0.6) * (1 + d.treble)
+            sp = h * (0.012 + 0.02 * d.bass + self.rng.uniform(0, 0.012) + (0.012 if d.beat else 0))
+            self.p.append([i, w / 2 + self.rng.uniform(-w * 0.05, w * 0.05), h * 0.95,
+                           math.cos(a) * sp, math.sin(a) * sp,
+                           (d.t * 0.05 + self.rng.uniform(0, 0.25)) % 1.0, 1.0])
+        g = h * 0.0009
+        keep = []
+        for q in self.p:
+            q[1] += q[3]
+            q[2] += q[4]
+            q[4] += g
+            q[6] -= 0.012
+            if q[6] <= 0 or q[2] > h + 10:
+                self.cv.coords(self.items[q[0]], -9, -9, -9, -9)
+                self.free.append(q[0])
+                continue
+            s = 2 + 5 * q[6]
+            self.cv.coords(self.items[q[0]], q[1] - s, q[2] - s, q[1] + s, q[2] + s)
+            self.cv.itemconfigure(self.items[q[0]], fill=_hsv_hex(q[5], 0.7, q[6]))
+            keep.append(q)
+        self.p = keep
+
+
+class VisLissajous(Vis):
+    name = "Stereo Lissajous"
+
+    def build(self):
+        self.lines = [self.cv.create_line(0, 0, 1, 1, width=wd, smooth=True) for wd in (5, 2)]
+
+    def draw(self, d):
+        w, h = self.w, self.h
+        s = d.wave[-600:]
+        mid, side = (s[:, 0] + s[:, 1]) / 2, (s[:, 0] - s[:, 1]) / 2
+        m = min(w, h) * 0.45 * (1 + d.pulse * 0.3)
+        rot = d.t * 0.2
+        x = side * 2.2 * math.cos(rot) - mid * math.sin(rot)
+        y = side * 2.2 * math.sin(rot) + mid * math.cos(rot)
+        pts = np.column_stack([w / 2 + x * m, h / 2 - y * m]).ravel().tolist()
+        for k, item in enumerate(self.lines):
+            self.cv.coords(item, *pts)
+            self.cv.itemconfigure(item, fill=_hsv_hex(0.45 + d.treble * 0.4 + d.t * 0.02,
+                                                      0.9 - k * 0.5, 0.5 + 0.5 * k))
+
+
+class VisGlitch(Vis):
+    """Glitch Art (3.4, made calm at the owner's request): green Japanese characters
+    falling in columns like digital rain. The characters stay where they land and fade
+    out behind each falling head; a few flicker to other characters. The music only
+    nudges it: the rain speeds up a little with the level and the heads brighten on
+    the beat."""
+    name = "Glitch Art"
+    KANA = "ｦｱｳｴｵｶｷｹｺｻｼｽｾｿﾀﾂﾃﾅﾆﾇﾈﾊﾋﾎﾏﾐﾑﾒﾓﾔﾕﾗﾘﾜ"
+    PLAIN = "0123456789Z:.=*+-<>|"
+    FONTS = ("Noto Sans Mono CJK JP", "Noto Sans CJK JP", "MS Gothic", "Yu Gothic",
+             "Meiryo", "Source Han Sans JP", "IPAGothic", "TakaoGothic", "VL Gothic")
+    TRAIL = 18
+
+    def build(self):
+        fams = set(tkfont.families(self.cv))
+        fam = next((f for f in self.FONTS if f in fams), None)
+        # no Japanese font: digits and symbols only, so nothing shows as a box
+        self.chars = (self.KANA + self.PLAIN) if fam else self.PLAIN
+        self.fs = fs = max(14, int(self.h / 38))
+        font = (fam or MONO, -fs)               # negative = pixels
+        self.cw = cw = max(10, int(fs * 1.1))
+        self.rows = int(self.h / fs) + 1
+        n = max(4, int(self.w / cw))
+        # rank 0 is the head (near white), then greens fading into the dark
+        self.cols_hex = ["#d6ffe0", "#8dffa8"] + [
+            _mix_hex("#00160a", "#22e05a", (1 - k / (self.TRAIL - 1)) ** 1.4)
+            for k in range(2, self.TRAIL)]
+        self.col = []
+        r = self.rng
+        for i in range(n):
+            tag = f"rain{i}"
+            x = i * cw + cw // 2
+            row = -r.randint(0, self.rows)
+            items = [self.cv.create_text(x, (row - k) * fs, text=r.choice(self.chars), font=font,
+                                         fill=self.cols_hex[k], anchor="n",
+                                         tags=(tag, "rainhead") if k == 0 else (tag,))
+                     for k in range(self.TRAIL)]
+            self.col.append({"tag": tag, "items": items, "row": row,
+                             "period": r.uniform(2.5, 6.5), "t": r.uniform(0, 6)})
+        self.head = self.cols_hex[0]
+
+    def draw(self, d):
+        r, fs, cv = self.rng, self.fs, self.cv
+        speed = 1.0 + 0.5 * d.level + 0.25 * d.pulse
+        for c in self.col:
+            c["t"] += speed
+            if c["t"] < c["period"]:
+                continue
+            c["t"] -= c["period"]
+            items = c["items"]
+            # one cell down: every character keeps its place on screen (item k takes the
+            # character item k-1 had), the head writes a new one, the last one fades out
+            texts = [cv.itemcget(it, "text") for it in items]
+            cv.move(c["tag"], 0, fs)
+            c["row"] += 1
+            cv.itemconfigure(items[0], text=r.choice(self.chars))
+            for k in range(1, len(items)):
+                cv.itemconfigure(items[k], text=texts[k - 1])
+            if c["row"] - self.TRAIL > self.rows:          # gone: start again above the top
+                new = -r.randint(0, self.rows // 2)
+                cv.move(c["tag"], 0, (new - c["row"]) * fs)
+                c["row"] = new
+                c["period"] = r.uniform(2.5, 6.5)
+        for _ in range(3):                                  # a little flicker
+            c = r.choice(self.col)
+            cv.itemconfigure(r.choice(c["items"][2:]), text=r.choice(self.chars))
+        head = _mix_hex(self.cols_hex[0], "#ffffff", min(1.0, d.pulse * 0.8))
+        if head != self.head:
+            self.head = head
+            cv.itemconfigure("rainhead", fill=head)
+
+
+VISUALIZERS = [VisBars, VisScope, VisAmbience, VisTunnel, VisStars, VisRadial, VisFire,
+               VisParticles, VisLissajous, VisGlitch]
+
+
+class Visualizer:
+    """The visualizer page: a black stage, the controls bar under it (prev / name /
+    next, Full screen, Back). Keys: ←/→ change visualizer, F or F11 or a
+    double-click toggles full screen, Esc leaves full screen, then the page."""
+    FPS = 30
+
+    def __init__(self, app):
+        self.app = app
+        self.data = VisData()
+        self.index = max(0, min(len(VISUALIZERS) - 1, int(app.vis_index)))
+        self.vis = None
+        self.full = False
+        self._job = None
+        self._size = (0, 0)
+        self._last = time.monotonic()
+        self._title_until = 0.0
+        w = self.win = tk.Frame(app, bg="#000000")
+        w._solid = True
+        self.bar = tk.Frame(w, bg=C["bg"], padx=10, pady=8)
+        self.bar.pack(side="bottom", fill="x")
+        b = app.flat_button(self.bar, "←  Back to Muzakk Player", self.close, size=11)
+        b.pack(side="left")
+        app.flat_button(self.bar, "◄", lambda: self.step(-1), "claude_hi", size=11).pack(
+            side="left", padx=(24, 0))
+        self.name_lbl = tk.Label(self.bar, text="", width=22, font=(MONO, 12, "bold"),
+                                 fg=title_ink("bg"), bg=C["bg"])
+        self.name_lbl.pack(side="left", padx=6)
+        app.flat_button(self.bar, "►", lambda: self.step(1), "claude_hi", size=11).pack(side="left")
+        app.flat_button(self.bar, "Full screen", self.toggle_full, "green", size=11).pack(
+            side="right")
+        self.cv = tk.Canvas(w, bg="#000000", highlightthickness=0, cursor="arrow")
+        self.cv.pack(side="top", fill="both", expand=True)
+        self.cv.bind("<Configure>", lambda e: self._rebuild())
+        self.cv.bind("<Double-Button-1>", lambda e: self.toggle_full())
+        self.cv.bind("<Motion>", lambda e: self._show_cursor())
+        for seq, fn in (("<Left>", lambda: self.step(-1)), ("<Right>", lambda: self.step(1)),
+                        ("f", self.toggle_full), ("F", self.toggle_full),
+                        ("<F11>", self.toggle_full), ("<Escape>", self.escape),
+                        ("<space>", app.toggle_pause)):
+            self.cv.bind(seq, lambda e, fn=fn: (fn(), "break")[1])
+        self._hide_job = None
+
+    # -- control -- #
+    def start(self):
+        self.app.show_page("visualizer")
+        self.cv.focus_set()
+        self._title_until = time.monotonic() + 4
+        if self._job is None:
+            self._tick()
+
+    def step(self, d):
+        self.index = (self.index + d) % len(VISUALIZERS)
+        self.app.vis_index = self.index
+        self._title_until = time.monotonic() + 3
+        self._rebuild(force=True)
+        self.cv.focus_set()
+
+    def toggle_full(self):
+        self.full = not self.full
+        try:
+            self.app.attributes("-fullscreen", self.full)
+        except tk.TclError:
+            self.full = False
+        if self.full:
+            self.bar.pack_forget()
+            self._title_until = time.monotonic() + 3
+        else:
+            self.bar.pack(side="bottom", fill="x", before=self.cv)
+            self.cv.configure(cursor="arrow")
+        self.cv.focus_set()
+
+    def escape(self):
+        if self.full:
+            self.toggle_full()
+        else:
+            self.close()
+
+    def _show_cursor(self):
+        if not self.full:
+            return
+        self.cv.configure(cursor="arrow")
+        if self._hide_job:
+            self.cv.after_cancel(self._hide_job)
+        self._hide_job = self.cv.after(2000, lambda: self.full and self.cv.configure(cursor="none"))
+
+    def close(self):
+        if self.full:
+            self.toggle_full()
+        if self._job:
+            self.cv.after_cancel(self._job)
+            self._job = None
+        self.app._save_settings()
+        self.app.show_page("player")
+
+    # -- drawing -- #
+    def _rebuild(self, force=False):
+        w, h = self.cv.winfo_width(), self.cv.winfo_height()
+        if w < 20 or h < 20 or (not force and (w, h) == self._size and self.vis):
+            return
+        self._size = (w, h)
+        self.cv.delete("all")
+        self.vis = VISUALIZERS[self.index](self.cv, w, h)
+        self.title = [self.cv.create_text(18, 16, anchor="nw", font=(MONO, 16, "bold"),
+                                          fill="#ffffff", text="", tags="title"),
+                      self.cv.create_text(18, 44, anchor="nw", font=(MONO, 11),
+                                          fill="#b8c4d8", text="", tags="title")]
+        self.name_lbl.configure(text=VISUALIZERS[self.index].name)
+
+    def _tick(self):
+        self._job = self.cv.after(int(1000 / self.FPS), self._tick)
+        if self.app.page != "visualizer" or not self.cv.winfo_ismapped():
+            return
+        if self.vis is None:
+            self._rebuild()
+            if self.vis is None:
+                return
+        now = time.monotonic()
+        dt, self._last = min(0.1, now - self._last), now
+        e = self.app.engine
+        self.data.update(e.vis_frames(), e.sr or 44100, dt)
+        try:
+            self.vis.draw(self.data)
+        except tk.TclError:
+            return
+        # the visualizer's name and the song fade in at the top, then out
+        left = self._title_until - now
+        if left > 0 and self.title:
+            t = self.app.meta(self.app.current) if self.app.current else None
+            song = f'{t["title"]}  ·  {t.get("track_artist") or t["artist"]}' if t else "Nothing playing"
+            a = min(1.0, left)
+            self.cv.itemconfigure(self.title[0], text=VISUALIZERS[self.index].name,
+                                  fill=_mix_hex("#000000", "#ffffff", a))
+            self.cv.itemconfigure(self.title[1], text=song, fill=_mix_hex("#000000", "#b8c4d8", a))
+            self.cv.tag_raise("title")
+        elif self.title:
+            self.cv.itemconfigure("title", text="")
+
+
+# --------------------------------------------------------------------------- #
 # Main window
 # --------------------------------------------------------------------------- #
+# --------------------------------------------------------------------------- #
+# Song effects (3.3 per song; 3.4 adds bass/treble, drops echo). Each control:
+# (key, label, short label, min, max, default, wheel step, palette key).
+# Settings (gear) chooses which of them the player shows; a hidden one is off.
+# --------------------------------------------------------------------------- #
+FX_DEFS = [("speed", "speed", "spd", 0.3, 2.0, 1.0, 0.05, "cyan"),
+           ("reverb", "reverb", "rvb", 0.0, 2.0, 0.0, 0.1, "purple"),
+           ("pitch", "pitch", "pch", -12.0, 12.0, 0.0, 1.0, "green"),
+           ("bass", "bass", "bas", -12.0, 12.0, 0.0, 1.0, "yellow"),
+           ("treble", "treble", "tre", -12.0, 12.0, 0.0, 1.0, "blue")]
+FX_KEYS = [d[0] for d in FX_DEFS]
+FX = {d[0]: d for d in FX_DEFS}
+FX_DEFAULTS = {d[0]: d[5] for d in FX_DEFS}
+FX_HINTS = {"speed": "playback speed, pitch follows like a record",
+            "reverb": "a room around the music",
+            "pitch": "key up or down in semitones, same tempo",
+            "bass": "low shelf, -12 to +12 dB",
+            "treble": "high shelf, -12 to +12 dB"}
+
+
+def fx_clamp(key, v):
+    _, _, _, lo, hi, _, step, _ = FX[key]
+    v = max(lo, min(hi, float(v)))
+    return float(round(v)) if step >= 1 else round(v, 2)
+
+
+def fx_text(key, v, short=False):
+    """How a control's value is shown (status line, or the mini player's short form)."""
+    if key == "speed":
+        return f"{round(v * 100)}" if short else f"{v:.2f}x"
+    if key == "reverb":
+        return f"{round(v * 100)}" if short else (f"{round(v * 100)}%" if v else "off")
+    if not v:
+        return "0"
+    return f"{v:+.0f}" if short or key == "pitch" else f"{v:+.0f} dB"
+
+
+def render_fx(data, sr, fx, progress=None):
+    """Bake a song's effects into its audio (3.4, "render to new file"): the same
+    processing as playback (speed resample, pitch, bass/treble, reverb), over the
+    whole song plus the reverb tail. progress(fraction) is called now and then."""
+    sp = fx.get("speed", 1.0)
+    if abs(sp - 1.0) > 1e-6:
+        data = resample(data, 1.0 / sp)
+    pitch, bass, treble, rev = (fx.get("pitch", 0.0), fx.get("bass", 0.0),
+                                fx.get("treble", 0.0), fx.get("reverb", 0.0))
+    tail = int(sr * 2.0) if rev > 0 else 0
+    if tail:
+        data = np.vstack([data, np.zeros((tail, 2), "float32")])
+    out = np.empty_like(data)
+    ps, eq, rv = PitchShift(sr), ShelfEQ(sr), Reverb(sr) if rev > 0 else None
+    n, step = len(data), 4096
+    for a in range(0, n, step):
+        o = data[a:a + step].copy()
+        if pitch:
+            ps.process(o, pitch)
+        if bass or treble:
+            eq.process(o, bass, treble)
+            np.clip(o, -1.0, 1.0, out=o)
+        if rv is not None:
+            wet = rv.process(o)
+            o = (o + wet * (0.45 * rev)) / (1 + 0.3 * rev)
+        out[a:a + step] = np.clip(o, -1.0, 1.0)
+        if progress and (a // step) % 64 == 0:
+            progress(a / n)
+    if progress:
+        progress(1.0)
+    return out
+
+
 class MiniPlayer:
     """The mini player: the song that is playing, previous / play-pause / next and
     the command box. Opening it hides the main window. "Full player" brings the
@@ -5600,6 +6494,7 @@ class MiniPlayer:
         self.app = app
         self._icons, self._kind = {}, None
         w = self.win = tk.Toplevel(app, bg=C["bg"])
+        w.withdraw()        # placed before it is first shown: window managers (KWin) ignore later moves
         w.title(APP_NAME)
         w.resizable(False, False)
         try:
@@ -5618,23 +6513,36 @@ class MiniPlayer:
         self.b_prev = self._button(bar, app.prev, icon="prev")
         self.b_play = self._button(bar, app.toggle_pause, icon="play")
         self.b_next = self._button(bar, app.next, icon="next")
-        # 3.3: speed / reverb / pitch / echo as numbers; scroll one to change it
+        self._button(bar, lambda: app.close_mini(pause=False), text="Full player", side="right")
+        self.b_pin = self._button(bar, lambda: self.set_pinned(not app.mini_pinned),
+                                  text="On top", side="right")
+
+        # 3.4: volume (- / bar / +) and the song's effects as numbers; scroll a
+        # number to change it, double-click it to reset it
+        row2 = tk.Frame(w, bg=C["bg"], padx=10)
+        row2.pack(fill="x", pady=(6, 0))
+        self._button(row2, lambda: app.set_volume(app.volume - 0.05), text="−")
+        vol = self.vol_line = RichLine(row2, size=9, width=19)
+        vol.pack(side="left", padx=(0, 5))
+        for i in range(10):
+            vol.tag_bind(f"v{i}", "<Button-1>", lambda e, i=i: app.set_volume((i + 1) / 10))
+        vol.bind("<MouseWheel>", lambda e: app.set_volume(app.volume + (0.05 if e.delta > 0 else -0.05)))
+        vol.bind("<Button-4>", lambda e: app.set_volume(app.volume + 0.05))
+        vol.bind("<Button-5>", lambda e: app.set_volume(app.volume - 0.05))
+        vol.configure(cursor="hand2")
+        self._button(row2, lambda: app.set_volume(app.volume + 0.05), text="+")
         self._hot, self._hot_job = None, None
-        fx = self.fx_line = RichLine(bar, size=9, width=30)
+        fx = self.fx_line = RichLine(row2, size=9, width=44)
         fx.pack(side="left", padx=(8, 0))
         fx.bind("<MouseWheel>", lambda e: self._fx_wheel(e, e.delta > 0))
         fx.bind("<Button-4>", lambda e: self._fx_wheel(e, True))
         fx.bind("<Button-5>", lambda e: self._fx_wheel(e, False))
-        for tag, reset in (("m_spd", lambda: app.set_speed(1.0)),
-                           ("m_rvb", lambda: app.set_reverb(0.0)),
-                           ("m_pch", lambda: app.set_pitch(0.0)),
-                           ("m_ech", lambda: app.set_echo(0.0))):
-            fx.tag_bind(tag, "<Double-Button-1>", lambda e, r=reset, t=tag: (r(), self._flash(t)))
+        for key in FX_KEYS:
+            tag = "m_" + key
+            fx.tag_bind(tag, "<Double-Button-1>",
+                        lambda e, k=key: (app.set_fx(k, FX_DEFAULTS[k]), self._flash("m_" + k)))
             fx.tag_bind(tag, "<Enter>", lambda e: fx.configure(cursor="sb_v_double_arrow"))
             fx.tag_bind(tag, "<Leave>", lambda e: fx.configure(cursor="arrow"))
-        self._button(bar, lambda: app.close_mini(pause=False), text="Full player", side="right")
-        self.b_pin = self._button(bar, lambda: self.set_pinned(not app.mini_pinned),
-                                  text="On top", side="right")
 
         box = tk.Frame(w, bg=C["bg"], padx=10, pady=8)
         box.pack(fill="x")
@@ -5718,13 +6626,10 @@ class MiniPlayer:
     def _fx_wheel(self, e, up):
         tags = self.fx_line.tag_names(f"@{e.x},{e.y}")
         a, d = self.app, 1 if up else -1
-        for tag, fn in (("m_spd", lambda: a.set_speed(a.speed + 0.05 * d)),
-                        ("m_rvb", lambda: a.set_reverb(a.reverb + 0.1 * d)),
-                        ("m_pch", lambda: a.set_pitch(a.pitch + d)),
-                        ("m_ech", lambda: a.set_echo(a.echo + 0.05 * d))):
-            if tag in tags:
-                fn()
-                self._flash(tag)
+        for key in FX_KEYS:
+            if "m_" + key in tags:
+                a.set_fx(key, getattr(a, key) + FX[key][6] * d)
+                self._flash("m_" + key)
                 break
         return "break"
 
@@ -5742,17 +6647,25 @@ class MiniPlayer:
 
     def fx_sync(self):
         a = self.app
+        k = max(0, min(10, round(a.volume * 10)))
+        vparts = [("vol ", "dim")]
+        for i in range(10):
+            vparts.append(("█" if i < k else "░", ("pink" if i < k else "faint") + f" v{i}"))
+        vparts.append((f" {round(a.volume * 100)}%", "pink"))
+        self.vol_line.set(vparts)
         parts = []
-        for tag, name, val, col, on in (
-                ("m_spd", "spd", f"{round(a.speed * 100)}", "cyan", a.speed != 1.0),
-                ("m_rvb", "rvb", f"{round(a.reverb * 100)}", "purple", a.reverb > 0),
-                ("m_pch", "pch", f"{a.pitch:+.0f}" if a.pitch else "0", "green", a.pitch != 0),
-                ("m_ech", "ech", f"{round(a.echo * 100)}", "yellow", a.echo > 0)):
+        for key in FX_KEYS:
+            if not a.fx_shown.get(key, True):
+                continue
+            tag, v = "m_" + key, getattr(a, key)
+            col, on = FX[key][7], v != FX_DEFAULTS[key]
             hot = tag == self._hot
-            parts += [(name + " ", ("claude_hi" if hot else "dim") + " " + tag),
-                      (val, ("claude_hi bold" if hot else col if on else "faint") + " " + tag),
+            parts += [(FX[key][2] + " ", ("claude_hi" if hot else "dim") + " " + tag),
+                      (fx_text(key, v, short=True),
+                       ("claude_hi bold" if hot else col if on else "faint") + " " + tag),
                       ("  ", tag)]
-        parts[-1] = ("", "")
+        if parts:
+            parts[-1] = ("", "")
         self.fx_line.set(parts)
 
     def note(self, parts):
@@ -5811,12 +6724,24 @@ class Muzak(tk.Tk):
         s = load_json(SETTINGS_FILE, {})
         self.setup_done = bool(s.get("setup_done", not first_run))
         self.volume = float(s.get("volume", 0.8))
-        # 3.3: speed, reverb, pitch and echo belong to the song playing. Every song
-        # starts at the defaults unless it has a preset saved with "save".
-        self.speed, self.reverb, self.pitch, self.echo = 1.0, 0.0, 0.0, 0.0
+        # 3.3: speed, reverb, pitch (3.4: bass, treble) belong to the song playing. Every
+        # song starts at the defaults unless it has a preset saved with "save".
+        for k in FX_KEYS:
+            setattr(self, k, FX_DEFAULTS[k])
+        shown = s.get("fx_controls") if isinstance(s.get("fx_controls"), dict) else {}
+        self.fx_shown = {k: bool(shown.get(k, True)) for k in FX_KEYS}
+        self.render_job = None          # (title, fraction) while a song is being rendered
+        self.vis_index = int(s.get("visualizer", 0)) if str(s.get("visualizer", 0)).isdigit() else 0
+        self.visualizer = None
+        self.update_job = None          # (text, fraction) while an update downloads
         self.presets = load_json(PRESETS_FILE, {})
         if not isinstance(self.presets, dict):
             self.presets = {}
+        # 3.4: presets from older versions are read with their missing controls (bass,
+        # treble) at the defaults and the dropped echo ignored; one that ends up all
+        # defaults (it only had echo) counts as no preset
+        self.presets = {p: v for p, v in self.presets.items()
+                        if isinstance(v, dict) and self._fx_from(v) != FX_DEFAULTS}
         ex = s.get("experimental") if isinstance(s.get("experimental"), dict) else {}
         # karaoke and 8D are never remembered: a silent vocal-less start would confuse
         self.exp = {"bpmmatch": bool(ex.get("bpmmatch")), "flow": bool(ex.get("flow")),
@@ -5925,10 +6850,7 @@ class Muzak(tk.Tk):
         self.tracklist.has_preset = lambda p: p in self.presets
         self._load_background()
         self.engine.set_volume(self.volume)
-        self.engine.set_speed(self.speed)
-        self.engine.set_reverb(self.reverb)
-        self.engine.set_pitch(self.pitch)
-        self.engine.set_echo(self.echo)
+        self._push_fx()
         self.refresh_tree()
         self._update_now()
         self._update_status()
@@ -6011,12 +6933,21 @@ class Muzak(tk.Tk):
                                   cursor="hand2")
         self.mini_btn.pack(side="right", fill="y")
         self.mini_btn.bind("<Button-1>", lambda e: self.open_mini())
+        self.vis_btn = BackLabel(top, text="► Start Visualizer", fg="claude_hi", padx=16,
+                                 hover=True, cursor="hand2")
+        self.vis_btn.pack(side="right", fill="y")
+        self.vis_btn.bind("<Button-1>", lambda e: self.open_visualizer())
+        self.settings_btn = BackLabel(top, text="⚙ Settings", fg="claude_hi", padx=16,
+                                      hover=True, cursor="hand2")
+        self.settings_btn.pack(side="right", fill="y")
+        self.settings_btn.bind("<Button-1>", lambda e: self.open_settings())
         self.header = RichLine(top, size=11)
         self.header.configure(pady=8)
         self.header.pack(side="left", fill="x", expand=True)
         self.header.bind("<Button-3>", self._header_menu)
         self._rule()
-        for wd, off in ((self.header, 0), (self.theme_btn, -1), (self.mini_btn, -1)):
+        for wd, off in ((self.header, 0), (self.theme_btn, -1), (self.mini_btn, -1),
+                        (self.settings_btn, -1), (self.vis_btn, -1)):
             self._sized("header", wd, off)
 
         # bottom area, packed bottom-up
@@ -6062,6 +6993,10 @@ class Muzak(tk.Tk):
         prog.pack(fill="x", pady=(4, 2))
         self.pos_lbl = BackLabel(prog, text="0:00", width=7, anchor="w", fg="yellow")
         self.pos_lbl.pack(side="left", padx=(12, 0))
+        # 3.4: the song's preset buttons (save / reset / render) sit at the end of the
+        # seek row, so they stay visible however many controls the status line shows
+        self.preset_line = RichLine(prog, size=10, width=24)
+        self.preset_line.pack(side="right", padx=(0, 12))
         self.seekbar = SeekBar(prog, self.seek_fraction)
         self.seekbar.pack(side="left", fill="x", expand=True, padx=6)
         self.len_lbl = BackLabel(prog, text="0:00", width=7, anchor="e", fg="dim")
@@ -6076,14 +7011,19 @@ class Muzak(tk.Tk):
         self.status.bind("<MouseWheel>", self._status_wheel)
         self.status.bind("<Button-4>", lambda e: (setattr(e, "delta", 120), self._status_wheel(e))[1])
         self.status.bind("<Button-5>", lambda e: (setattr(e, "delta", -120), self._status_wheel(e))[1])
-        # double-click resets: speed back to 1.00x, reverb off
-        self.status.tag_bind("c_speed", "<Double-Button-1>", lambda e: self.set_speed(1.0))
-        self.status.tag_bind("c_rev", "<Double-Button-1>", lambda e: self.set_reverb(0.0))
-        self.status.tag_bind("c_pitch", "<Double-Button-1>", lambda e: self.set_pitch(0.0))
-        self.status.tag_bind("c_save", "<Button-1>", lambda e: self.save_preset())
-        self.status.tag_bind("c_echo", "<Double-Button-1>", lambda e: self.set_echo(0.0))
-        for tag in ("c_shuffle", "c_repeat", "c_vol", "c_speed", "c_rev", "c_pitch", "c_echo",
-                    "c_save"):
+        # double-click a control to reset it (speed back to 1.00x, reverb off, ...)
+        for k in FX_KEYS:
+            self.status.tag_bind("c_" + k, "<Double-Button-1>",
+                                 lambda e, k=k: self.set_fx(k, FX_DEFAULTS[k]))
+        pl = self.preset_line
+        pl.tag_bind("c_save", "<Button-1>", lambda e: self.save_preset())
+        pl.tag_bind("c_reset", "<Button-1>", lambda e: self.reset_preset())
+        pl.tag_bind("c_render", "<Button-1>", lambda e: self.render_preset())
+        for tag in ("c_save", "c_reset", "c_render"):
+            pl.tag_bind(tag, "<Enter>", lambda e: pl.configure(cursor="hand2"))
+            pl.tag_bind(tag, "<Leave>", lambda e: pl.configure(cursor="arrow"))
+        self._sized("status", pl)
+        for tag in ["c_shuffle", "c_repeat", "c_vol"] + ["c_" + k for k in FX_KEYS]:
             self.status.tag_bind(tag, "<Enter>", lambda e: self.status.configure(cursor="hand2"))
             self.status.tag_bind(tag, "<Leave>", lambda e: self.status.configure(cursor="arrow"))
         self._rule("bottom")
@@ -6113,14 +7053,9 @@ class Muzak(tk.Tk):
         up = e.delta > 0
         if "c_vol" in tags:
             self.set_volume(self.volume + (0.05 if up else -0.05))
-        elif "c_speed" in tags:
-            self.set_speed(self.speed + (0.05 if up else -0.05))
-        elif "c_rev" in tags:
-            self.set_reverb(self.reverb + (0.1 if up else -0.1))
-        elif "c_pitch" in tags:
-            self.set_pitch(self.pitch + (1 if up else -1))
-        elif "c_echo" in tags:
-            self.set_echo(self.echo + (0.05 if up else -0.05))
+        for k in FX_KEYS:
+            if "c_" + k in tags:
+                self.set_fx(k, getattr(self, k) + FX[k][6] * (1 if up else -1))
         return "break"
 
     def _hint_parts(self):
@@ -6260,7 +7195,18 @@ class Muzak(tk.Tk):
             "speed": ("<0.3-2>", "Playback speed (pitch follows, like a record)", self.c_speed),
             "reverb": ("<0-200>", "Reverb amount in %, 0 = off", self.c_reverb),
             "pitch": ("<-12..12>", "Pitch in semitones, speed stays the same", self.c_pitch),
-            "echo": ("<0-100>", "Echo amount in %, 0 = off", self.c_echo),
+            "bass": ("<-12..12>", "Bass in dB, 0 = flat", lambda a: self.c_eq("bass", a)),
+            "treble": ("<-12..12>", "Treble in dB, 0 = flat", lambda a: self.c_eq("treble", a)),
+            "save": ("", "Save the song's effects as its preset", lambda a: self.save_preset()),
+            "reset": ("", "Reset the song's effects and forget its preset",
+                      lambda a: self.reset_preset()),
+            "render": ("", "Render the song's saved preset to a new file",
+                       lambda a: self.render_preset()),
+            "visualizer": ("", "Start the visualizer (F = full screen, ←/→ = change)",
+                           lambda a: self.open_visualizer()),
+            "settings": ("", "Choose the player's controls, check for updates",
+                         lambda a: self.open_settings()),
+            "update": ("", "Check GitHub for a newer Muzakk", lambda a: self.check_update()),
             "shuffle": ("[on|off]", "Toggle shuffle", self.c_shuffle),
             "repeat": ("[off|all|one]", "Set or cycle repeat mode", self.c_repeat),
             "queue": ("[song/album/link]", "Show up next, or add to it (library, else YouTube)",
@@ -6622,15 +7568,18 @@ class Muzak(tk.Tk):
         self.ok(("Pitch ", "dim"), (f"{self.pitch:+.0f} semitones" if self.pitch else "normal",
                                     "green"))
 
-    def c_echo(self, arg):
+    def c_eq(self, key, arg):
         if arg:
-            a = arg.lower().rstrip("%")
+            a = arg.lower().replace("db", "").strip()
             try:
-                v = 0.0 if a == "off" else float(a)
+                v = 0.0 if a in ("off", "reset", "flat") else float(a)
             except ValueError:
-                return self.err("Usage: /echo 0-100   (percent; 0 or off turns it off)")
-            self.set_echo(v / 100)
-        self.ok(("Echo ", "dim"), (f"{round(self.echo * 100)}%" if self.echo else "off", "yellow"))
+                return self.err(f"Usage: /{key} -12..12   (dB; 0 or off is flat)")
+            self.set_fx(key, v)
+        v = getattr(self, key)
+        self.ok((key.capitalize() + " ", "dim"), (fx_text(key, v) if v else "flat", FX[key][7]))
+        if not self.fx_shown.get(key, True):
+            self.sub(f"The {key} control is hidden in Settings, so it is off.", "faint")
 
     # ---- experimental (3.3) ------------------------------------------- #
     def _onoff(self, arg, current):
@@ -7761,13 +8710,6 @@ class Muzak(tk.Tk):
             for name in names[c * per:(c + 1) * per]:
                 self._theme_row(col, name)
 
-        head("FONT", 12)
-        frow = tk.Frame(inner, bg=C["panel"])
-        frow.pack(fill="x")
-        tk.Label(frow, text=MONO, font=(MONO, 10), fg=C["fg"], bg=C["panel"]).pack(side="left")
-        self.flat_button(frow, "Change…", lambda: (self._close_theme_menu(), self.choose_font()),
-                         "claude_hi", size=9).pack(side="right")
-
         head("BACKGROUND PICTURE", 12)
         if Image is None:
             tk.Label(inner, text="needs the Pillow package", font=(MONO, 9), fg=C["faint"],
@@ -7795,6 +8737,13 @@ class Muzak(tk.Tk):
                      font=(MONO, 9), fg=C["dim"], bg=C["panel"]).pack(anchor="w")
             slider(0, 100, round((1 - self.bg_dim) * 100),
                    lambda v: self.set_bg_dim(1 - v / 100))
+
+        # 3.4: the font moved into the theme editor; one big button opens it
+        ed = self.flat_button(inner, "✻  Theme Editor",
+                              lambda: (self._close_theme_menu(), self.open_designer()),
+                              "claude_hi", size=12)
+        ed.configure(pady=10, highlightbackground=C["claude"], fg=title_ink("btn"))
+        ed.pack(fill="x", pady=(14, 0))
 
         p.update_idletasks()
         ph = p.winfo_reqheight()
@@ -7889,6 +8838,13 @@ class Muzak(tk.Tk):
             self.apply_theme(name)
             self.ok(("Theme  ", "dim"), (name, "claude_hi"))
 
+    def open_visualizer(self):
+        if self.mini is not None:
+            self.close_mini()
+        if self.visualizer is None:
+            self.visualizer = Visualizer(self)
+        self.visualizer.start()
+
     def open_designer(self):
         if self.mini is not None:
             self.close_mini()
@@ -7900,7 +8856,8 @@ class Muzak(tk.Tk):
     def show_page(self, name):
         """Show one page in the window: "player", "editor" or "designer"."""
         pages = {"player": self.player_page, "editor": getattr(self.editor, "win", None),
-                 "designer": getattr(self.designer, "win", None)}
+                 "designer": getattr(self.designer, "win", None),
+                 "visualizer": getattr(self.visualizer, "win", None)}
         self._close_theme_menu()
         for n, w in pages.items():
             if w is not None and n != name and w.winfo_exists():
@@ -8101,14 +9058,14 @@ class Muzak(tk.Tk):
         if paths:
             self.editor.open_paths(paths)
 
-    def add_saved_track(self, path):
-        """A file saved by the editor joins the library (as a "muzakked" song)."""
+    def add_saved_track(self, path, label="Muzakked"):
+        """A file saved by the editor (or rendered, 3.4) joins the library."""
         t = read_track(path)
         if t:
             self.tracks[path] = t
             save_json(LIBRARY_FILE, list(self.tracks.values()))
             self.refresh_tree()
-            self.ok(("Muzakked  ", "blue"), *self._track_parts(t))
+            self.ok((label + "  ", "blue"), *self._track_parts(t))
             self.sub(path, "faint")
 
     def _header_menu(self, e):
@@ -8138,6 +9095,10 @@ class Muzak(tk.Tk):
                           command=lambda: self._copy_links(yt))
         if not many and not yt:
             m.add_command(label="Edit metadata…", command=lambda: self.edit_metadata(paths[0]))
+        files = [f for f in (p if not is_stream(p) else self.downloads.get(p) for p in paths)
+                 if f and os.path.exists(f)]
+        if files:
+            m.add_command(label="Open file location", command=lambda: self.open_location(files[0]))
         if DOWNLOADS:
             local = [p for p in paths if not is_stream(p)]
             if yt:
@@ -8156,6 +9117,47 @@ class Muzak(tk.Tk):
         elif not yt:
             m.add_command(label=f"Remove{n} from library", command=self.remove_cursor)
         self.popup_menu(m, x, y)
+
+    def open_location(self, path):
+        """Show the song in the system file manager (Explorer, Dolphin, Nautilus…),
+        selected when the file manager supports it (3.4)."""
+        path = os.path.abspath(path)
+        if not os.path.exists(path):
+            self.err(f"File not found: {path}")
+            return
+        folder = os.path.dirname(path)
+        try:
+            if sys.platform == "win32":
+                subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", "-R", path])
+            else:
+                env = dict(os.environ)
+                env.pop("LD_LIBRARY_PATH", None)      # a frozen build's libs confuse the desktop's tools
+                uri = Path(path).as_uri()
+                done = False
+                # the freedesktop FileManager1 call opens the folder with the file selected
+                for cmd in (["gdbus", "call", "--session", "--dest", "org.freedesktop.FileManager1",
+                             "--object-path", "/org/freedesktop/FileManager1",
+                             "--method", "org.freedesktop.FileManager1.ShowItems", f"['{uri}']", ""],
+                            ["dbus-send", "--session", "--print-reply", "--dest=org.freedesktop.FileManager1",
+                             "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1.ShowItems",
+                             f"array:string:{uri}", "string:"]):
+                    if shutil.which(cmd[0]):
+                        try:
+                            done = subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL,
+                                                  stderr=subprocess.DEVNULL, timeout=5).returncode == 0
+                        except (OSError, subprocess.SubprocessError):
+                            done = False
+                        if done:
+                            break
+                if not done:
+                    subprocess.Popen(["xdg-open", folder], env=env, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+        except OSError as e:
+            self.err(f"Could not open the file manager: {e}")
+            return
+        self.ok(("Opened  ", "dim"), (folder, "claude"))
 
     def _tree_menu(self, e):
         row = self.tree.identify_row(e.y)
@@ -8195,6 +9197,129 @@ class Muzak(tk.Tk):
         else:
             m.add_command(label="Play", command=play, state="normal" if self.view else "disabled")
         self.popup_menu(m, e.x_root, e.y_root)
+
+    # ---- settings (3.4) ------------------------------------------------- #
+    def open_settings(self):
+        """The gear: which song controls the player shows (a hidden one is off),
+        and updates from GitHub."""
+        ov = Overlay(self, "Settings", note="Song controls shown in the status line and "
+                     "the mini player. A hidden control is switched off.")
+        shown = dict(self.fx_shown)
+        rows = []
+
+        def show():
+            for k, row, dot, lab, hint in rows:
+                on = shown[k]
+                dot.configure(text="●" if on else "○", fg=C[FX[k][7]] if on else C["dim"],
+                              bg=C["panel"])
+                lab.configure(fg=C["fg"] if on else C["dim"], bg=C["panel"])
+                hint.configure(fg=C["dim"], bg=C["panel"])
+
+        def flip(k):
+            shown[k] = not shown[k]
+            show()
+            self.fx_shown = dict(shown)
+            self._push_fx()
+            self._update_status()
+            self._save_settings()
+
+        for k in FX_KEYS:
+            row = tk.Frame(ov.inner, bg=C["panel"], cursor="hand2", padx=6, pady=4)
+            row.pack(fill="x")
+            dot = tk.Label(row, font=(MONO, 10))
+            dot.pack(side="left")
+            lab = tk.Label(row, text=" " + FX[k][1].ljust(9), font=(MONO, 10, "bold"))
+            lab.pack(side="left")
+            hint = tk.Label(row, text=FX_HINTS[k], font=(MONO, 9))
+            hint.pack(side="left")
+            rows.append((k, row, dot, lab, hint))
+            for x in (row, dot, lab, hint):
+                x.bind("<Button-1>", lambda e, k=k: flip(k))
+        show()
+        upd = tk.Frame(ov.inner, bg=C["panel"])
+        upd.pack(fill="x", pady=(14, 0))
+        heading(upd, "Updates", "panel", size=10).pack(anchor="w")
+        tk.Label(upd, text=f"Muzakk Player {__version__}  ·  new versions come from\n{UPDATE_REPO_URL}",
+                 font=(MONO, 9), fg=C["dim"], bg=C["panel"], justify="left").pack(anchor="w", pady=(2, 6))
+
+        def check():
+            ov.close()
+            self.check_update()
+        self.flat_button(upd, "Check for updates", check, "green", size=9).pack(anchor="w")
+        ov.buttons([("Close", ov.close, "claude_hi")])
+        ov.keys["<Return>"] = ov.close
+        ov.run()
+
+    def check_update(self):
+        """Ask GitHub for the newest release; offer to download and install it."""
+        if self.update_job:
+            return self.err("An update is already downloading.")
+        self.say([("✻ ", "sym claude"), ("Checking for updates…", "dim")])
+        self.bg(latest_release, self._update_found)
+
+    def _update_found(self, rel, e):
+        if e:
+            return self.err(f"Could not check for updates: {e}")
+        if not rel or not rel.get("version"):
+            return self.err("No published version was found on GitHub.")
+        new, cur = rel["version"], __version__
+        if version_tuple(new) <= version_tuple(cur):
+            return self.ok(("Up to date  ", "green"),
+                           (f"Muzakk Player {cur} is the newest version", "dim"))
+        asset = rel.get("asset")
+        if not asset:
+            self.ok(("Muzakk ", "dim"), (new, "yellow bold"), (" is out", "dim"))
+            self.sub(f"There is no {'Windows' if sys.platform == 'win32' else 'Linux'} "
+                     f"download in it yet: {rel.get('page') or UPDATE_REPO_URL}", "faint")
+            return
+        if not self.ask_yes_no("Update available",
+                               f"Muzakk Player {new} is available (you have {cur}).\n\n"
+                               f"Download {asset['name']} ({asset['size'] / 1048576:.0f} MB) "
+                               "and install it now?", yes="Update", no="Later"):
+            return
+        target = Path(tempfile.gettempdir()) / asset["name"]
+        self.update_job = (f"updating to {new}", 0.0)
+        self._update_header()
+
+        def progress(f):
+            self.ui_q.put((lambda _r, _e, f=f: self._update_progress(new, f), None, None))
+        self.bg(lambda: download_file(asset["url"], target, progress),
+                lambda res, err: self._update_downloaded(new, target, err))
+
+    def _update_progress(self, new, f):
+        if self.update_job:
+            self.update_job = (f"updating to {new}", f)
+            self._update_header()
+
+    def _update_downloaded(self, new, target, e):
+        self.update_job = None
+        self._update_header()
+        if e:
+            return self.err(f"Update download failed: {e}")
+        if sys.platform == "win32":
+            self.ok(("Starting the installer for ", "dim"), (new, "yellow"))
+            try:
+                subprocess.Popen([str(target), "/SILENT", "/CLOSEAPPLICATIONS"],
+                                 creationflags=NO_WINDOW)
+            except OSError as err:
+                return self.err(f"Could not start the installer: {err}")
+            self.after(800, self.on_close)
+            return
+        if str(target).endswith(".pkg.tar.zst") and shutil.which("pkexec") and shutil.which("pacman"):
+            self.ok(("Installing ", "dim"), (target.name, "yellow"),
+                    ("  (asks for your password)", "faint"))
+
+            def done(code, err):
+                if err or code:
+                    self.err("The update was not installed.")
+                    return self.sub(f"Install it yourself: sudo pacman -U '{target}'", "faint")
+                self.ok(("Updated to ", "green"), (new, "yellow bold"),
+                        ("  restart Muzakk to use it", "dim"))
+            self.bg(lambda: subprocess.run(["pkexec", "pacman", "-U", "--noconfirm",
+                                            str(target)]).returncode, done)
+            return
+        self.ok(("Downloaded ", "green"), (str(target), "fg"))
+        self.sub("Install that file to finish the update.", "faint")
 
     def _host(self):
         """Dialogs open inside the full player window: the mini player hands over."""
@@ -8493,10 +9618,38 @@ class Muzak(tk.Tk):
         except (TypeError, ValueError, IndexError):
             x, y = x0 + w0 - mw, y0             # top right corner of the player
         x, y = self.keep_on_desktop(x, y, mw, mh)
+        # 3.4: the spot it was moved to is kept. The position must be set before the window
+        # is mapped (KWin places a mapped window itself), and as a user position.
+        m.win.wm_positionfrom("user")
         m.win.geometry(f"+{x}+{y}")
+        m.asked = (x, y)
+        m.offset = None
+        m.win.deiconify()
         self.withdraw()
         m.win.lift()
         m.win.focus_force()
+        m.win.bind("<Configure>", lambda e, m=m: self._mini_moved(m, e), add="+")
+        m.win.after(600, lambda m=m: self._mini_moved(m, learn=True))
+
+    def _mini_moved(self, m, e=None, learn=False):
+        """Remember where the mini player is (also when Muzakk is closed from it). The
+        window reports its inside corner; the title bar's offset, measured on the first
+        report, is taken off so it reopens exactly where it was instead of creeping down."""
+        if e is not None and e.widget is not m.win:
+            return
+        try:
+            x, y = m.win.winfo_rootx(), m.win.winfo_rooty()
+        except tk.TclError:
+            return
+        if not m.win.winfo_ismapped():
+            return
+        if m.offset is None:
+            if not learn:
+                return                      # still settling: the first reports can be early
+            m.offset = (x - m.asked[0], y - m.asked[1])
+            if not all(0 <= v <= 80 for v in m.offset):
+                m.offset = (0, 0)           # the WM placed it elsewhere: nothing to learn
+        self.mini_pos = [x - m.offset[0], y - m.offset[1]]
 
     def close_mini(self, pause=False):
         """Back to the full player. pause=True (the mini player's X) pauses the music."""
@@ -8504,7 +9657,7 @@ class Muzak(tk.Tk):
         if m is None:
             return
         try:
-            self.mini_pos = [m.win.winfo_x(), m.win.winfo_y()]
+            self._mini_moved(m)
             m.win.destroy()
         except tk.TclError:
             pass
@@ -8684,6 +9837,12 @@ class Muzak(tk.Tk):
         parts += [("   │  ", "faint"), (f"{len(self.tracks)} tracks", "dim")]
         if self.dl_pending:
             parts += [("   │  ", "faint"), (f"downloading {len(self.dl_pending)}…", "red")]
+        for job, col in ((self.render_job, "blue"), (self.update_job, "green")):
+            if job:                          # 3.4: render / update progress bar
+                name, f = job
+                k = max(0, min(12, round(f * 12)))
+                parts += [("   │  ", "faint"), (name, col), ("  ", ""), ("█" * k, col),
+                          ("░" * (12 - k), "faint"), (f" {round(f * 100)}%", col)]
         if self.scanning:
             parts += [("  scanning…", "yellow")]
         if kind == "history":
@@ -9002,30 +10161,36 @@ class Muzak(tk.Tk):
         elif name == "volume":
             self.set_volume(args[0])
 
-    def set_speed(self, v):
-        self.speed = round(max(0.3, min(2.0, v)), 2)
-        self.engine.set_speed(self.speed)
+    def set_fx(self, key, v):
+        """Change one of the song's effects (speed, reverb, pitch, bass, treble)."""
+        setattr(self, key, fx_clamp(key, v))
+        self._push_fx()
         self._update_status()
+
+    def _push_fx(self):
+        """Send the effects to the engine; a control hidden in Settings is off."""
+        for k in FX_KEYS:
+            getattr(self.engine, "set_" + k)(getattr(self, k) if self.fx_shown.get(k, True)
+                                             else FX_DEFAULTS[k])
+
+    def set_speed(self, v):
+        self.set_fx("speed", v)
 
     def set_reverb(self, v):
-        self.reverb = round(max(0.0, min(2.0, v)), 2)
-        self.engine.set_reverb(self.reverb)
-        self._update_status()
+        self.set_fx("reverb", v)
 
     def set_pitch(self, v):
-        self.pitch = float(round(max(-12.0, min(12.0, v))))
-        self.engine.set_pitch(self.pitch)
-        self._update_status()
+        self.set_fx("pitch", v)
 
-    def set_echo(self, v):
-        self.echo = round(max(0.0, min(1.0, v)), 2)
-        self.engine.set_echo(self.echo)
-        self._update_status()
+    def set_bass(self, v):
+        self.set_fx("bass", v)
 
-    # ---- per-song presets (3.3) ----------------------------------------- #
+    def set_treble(self, v):
+        self.set_fx("treble", v)
+
+    # ---- per-song presets (3.3; reset and render 3.4) -------------------- #
     def _fx_now(self):
-        return {"speed": self.speed, "reverb": self.reverb, "pitch": self.pitch,
-                "echo": self.echo}
+        return {k: getattr(self, k) for k in FX_KEYS}
 
     def _preset_state(self):
         """None (nothing playing), "saved" (matches the song's preset), "changed"
@@ -9033,42 +10198,148 @@ class Muzak(tk.Tk):
         if not self.current:
             return None
         saved = self.presets.get(self.current)
-        start = saved or {"speed": 1.0, "reverb": 0.0, "pitch": 0.0, "echo": 0.0}
-        same = all(abs(self._fx_now()[k] - float(start.get(k, 0))) < 1e-6 for k in start)
+        start = self._fx_from(saved or {})
+        now = self._fx_now()
+        same = all(abs(now[k] - start[k]) < 1e-6 for k in FX_KEYS)
         return ("saved" if saved else "none") if same else "changed"
 
+    def _fx_summary(self, fx):
+        return "  ".join(f"{FX[k][2]} {fx_text(k, fx.get(k, FX_DEFAULTS[k]), short=True)}"
+                         for k in FX_KEYS)
+
     def save_preset(self):
-        """Save speed/reverb/pitch/echo for the song playing (no new file: the song
-        just starts with them from now on). Saving the defaults forgets the preset."""
+        """Save the song's effects (no new file: the song just starts with them from
+        now on). Saving the defaults forgets the preset."""
         p = self.current
         if not p:
             return self.err("Nothing is playing.")
         now = self._fx_now()
         title = (self.meta(p) or {}).get("title", Path(p).name)
-        if now == {"speed": 1.0, "reverb": 0.0, "pitch": 0.0, "echo": 0.0}:
+        if now == FX_DEFAULTS:
             if self.presets.pop(p, None) is not None:
                 self.ok(("Preset removed  ", "dim"), (title, "claude"),
                         ("  plays at the defaults again", "faint"))
         else:
             self.presets[p] = now
             self.ok(("Preset saved  ", "dim"), (title, "claude"),
-                    (f'   spd {round(now["speed"] * 100)}  rvb {round(now["reverb"] * 100)}'
-                     f'  pch {now["pitch"]:+.0f}  ech {round(now["echo"] * 100)}', "faint"))
+                    ("   " + self._fx_summary(now), "faint"))
         save_json(PRESETS_FILE, self.presets)
         self._update_status()
         self.tracklist._schedule()          # the ● next to the song name
 
+    def _can_reset(self):
+        return bool(self.current) and (self.current in self.presets
+                                       or self._fx_now() != FX_DEFAULTS)
+
+    def reset_preset(self):
+        """Every effect back to its default, and the song's saved preset (the ● in
+        the list) is forgotten. Does nothing when the song is already reset."""
+        p = self.current
+        if not self._can_reset():
+            return
+        for k in FX_KEYS:
+            setattr(self, k, FX_DEFAULTS[k])
+        self._push_fx()
+        title = (self.meta(p) or {}).get("title", Path(p).name)
+        if self.presets.pop(p, None) is not None:
+            save_json(PRESETS_FILE, self.presets)
+            self.tracklist._schedule()
+        self.ok(("Reset  ", "dim"), (title, "claude"), ("  plays at the defaults", "faint"))
+        self._update_status()
+
+    def render_preset(self, path=None):
+        """Render a song's SAVED preset into a new file "<title> (rendered)" next to
+        it (or in Muzakk Files for YouTube songs), added to the library. Progress
+        shows in the title bar."""
+        path = path or self.current
+        if not path:
+            return self.err("Nothing is playing.")
+        pr = self.presets.get(path)
+        t = self.meta(path) or {}
+        title = t.get("title") or Path(path).stem
+        if not pr:
+            return self.err(f"{title} has no saved preset. Change it, click save, then render.")
+        if self.render_job:
+            return self.err("A song is already being rendered; wait for it to finish.")
+        fx = {k: (float(pr.get(k, FX_DEFAULTS[k])) if self.fx_shown.get(k, True)
+                  else FX_DEFAULTS[k]) for k in FX_KEYS}
+        if fx == FX_DEFAULTS:
+            return self.err("The saved preset only uses controls that are hidden in Settings.")
+        local = self.downloads.get(path) if is_stream(path) else path
+        if local and not os.path.exists(local):
+            local = None
+        if is_stream(path):
+            artist = clean_artist(t.get("artist", ""))
+            tags = {"title": clean_title(title, artist) + " (rendered)", "artist": artist,
+                    "album_artist": artist, "album": ""}
+        else:
+            album = "" if t.get("album") in (None, "", "Unknown Album") else t["album"]
+            tags = {"title": f"{title} (rendered)", "artist": t.get("track_artist") or t.get("artist", ""),
+                    "album_artist": t.get("artist", ""), "album": album}
+        if local and not is_stream(path):
+            folder = Path(os.path.dirname(local))
+        elif DOWNLOADS and self.muzakk_dir and os.path.isdir(self.muzakk_dir):
+            folder = muzakk_folder(self.muzakk_dir, tags["album_artist"] or tags["artist"], tags["album"])
+        elif local:
+            folder = Path(os.path.dirname(local))
+        else:
+            folder = Path.home() / "Music"
+        ext = os.path.splitext(local or "")[1].lower()
+        fmt = {".flac": "flac", ".wav": "wav"}.get(ext, "mp3")
+        depth = 24 if fmt == "flac" and (t.get("bits") or 16) > 16 else 16
+        out = str(unique_path(folder / (safe_name(tags["title"]) + "." + fmt)))
+        label = "rendering " + (title if len(title) <= 28 else title[:27] + "…")
+        self.render_job = (label, 0.0)
+        self._update_header()
+        self.ok(("Rendering  ", "dim"), (title, "claude"), ("   " + self._fx_summary(fx), "faint"))
+        meta = dict(t)
+
+        def progress(f):
+            self.ui_q.put((lambda _r, _e, f=f: self._render_progress(label, f), None, None))
+
+        def work():
+            if local:
+                data, sr = decode_audio(local)
+            else:
+                url, headers = self.youtube.resolve(meta)
+                data, sr = decode_url(url, headers)
+            progress(0.05)
+            data = render_fx(data, sr, fx, lambda f: progress(0.05 + 0.85 * f))
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            encode_audio(data, sr, out, fmt, tags, depth, 320)
+            return out
+
+        def done(res, e):
+            self.render_job = None
+            self._update_header()
+            if e:
+                return self.err(f"Render failed: {e}")
+            self.ok(("Rendered  ", "green"), (os.path.basename(res), "fg"))
+            self.add_saved_track(res, label="Rendered")
+        self.bg(work, done)
+
+    def _render_progress(self, title, f):
+        if self.render_job:
+            self.render_job = (title, max(self.render_job[1], f))
+            self._update_header()
+
+    @staticmethod
+    def _fx_from(pr):
+        """A saved preset as full effect values: anything missing or unreadable is the
+        default (older versions had no bass/treble; their echo is ignored)."""
+        out = {}
+        for k in FX_KEYS:
+            try:
+                out[k] = fx_clamp(k, pr.get(k, FX_DEFAULTS[k]))
+            except (TypeError, ValueError):
+                out[k] = FX_DEFAULTS[k]
+        return out
+
     def _apply_preset(self, path):
         """A different song became current: its preset, else the defaults."""
-        pr = self.presets.get(path) or {}
-        self.speed = round(max(0.3, min(2.0, float(pr.get("speed", 1.0)))), 2)
-        self.reverb = round(max(0.0, min(2.0, float(pr.get("reverb", 0.0)))), 2)
-        self.pitch = float(max(-12.0, min(12.0, float(pr.get("pitch", 0.0)))))
-        self.echo = round(max(0.0, min(1.0, float(pr.get("echo", 0.0)))), 2)
-        self.engine.set_speed(self.speed)
-        self.engine.set_reverb(self.reverb)
-        self.engine.set_pitch(self.pitch)
-        self.engine.set_echo(self.echo)
+        for k, v in self._fx_from(self.presets.get(path) or {}).items():
+            setattr(self, k, v)
+        self._push_fx()
 
     def toggle_shuffle(self):
         self.shuffle = not self.shuffle
@@ -9128,39 +10399,54 @@ class Muzak(tk.Tk):
 
     def _update_status(self):
         self.status.set(self._status_parts())
+        self.preset_line.set(self._preset_parts())
         if self.mini is not None:
             self.mini.fx_sync()
 
     def _status_parts(self):
+        many = sum(self.fx_shown.values()) > 3
+        w = 3 if many else 6                     # narrower bars with more controls
+        gap = "  " if many else "   "
+
         def bar(label, frac, col, tag, value, lit_on=True):
-            k = max(0, min(6, round(frac * 6)))
-            return [(f"   {label} ", "dim " + tag), ("█" * k, col + " " + tag),
-                    ("░" * (6 - k), "faint " + tag),
+            k = max(0, min(w, round(frac * w)))
+            return [(f"{gap}{label} ", "dim " + tag), ("█" * k, col + " " + tag),
+                    ("░" * (w - k), "faint " + tag),
                     (" " + value, (col if lit_on else "faint") + " " + tag)]
         parts = [("● shuffle" if self.shuffle else "○ shuffle",
                   ("green" if self.shuffle else "faint") + " c_shuffle"),
-                 ("   ", ""),
+                 (gap, ""),
                  ("repeat ", ("dim" if self.repeat != "off" else "faint") + " c_repeat"),
                  (self.repeat, ("blue bold" if self.repeat != "off" else "faint") + " c_repeat")]
         parts += bar("vol", self.volume, "pink", "c_vol", f"{round(self.volume * 100)}%")
-        parts += bar("speed", (self.speed - 0.3) / 1.7, "cyan", "c_speed", f"{self.speed:.2f}x")
-        parts += bar("reverb", self.reverb / 2.0, "purple", "c_rev",
-                     f"{round(self.reverb * 100)}%" if self.reverb else "off", self.reverb > 0)
-        parts += bar("pitch", (self.pitch + 12) / 24, "green", "c_pitch",
-                     f"{self.pitch:+.0f}" if self.pitch else "0", self.pitch != 0)
-        parts += bar("echo", self.echo, "yellow", "c_echo",
-                     f"{round(self.echo * 100)}%" if self.echo else "off", self.echo > 0)
+        for k in FX_KEYS:
+            if self.fx_shown.get(k, True):
+                _, label, short, lo, hi, dflt, _, col = FX[k]
+                if many and k != "bass":
+                    label = short
+                v = getattr(self, k)
+                txt = fx_text(k, v, short=many and k in ("bass", "treble"))
+                parts += bar(label, (v - lo) / (hi - lo), col, "c_" + k, txt,
+                             k == "speed" or v != dflt)
         short = {"bpmmatch": "bpm", "flow": "flow", "karaoke": "kar", "8d": "8d"}
         on = [short[n] for n in short if self.exp[n]]
         if on:
             parts += [("   exp ", "dim"), ("·".join(on), "yellow")]
-        state = self._preset_state()             # last item: save this song's settings
-        if state:
-            parts += [("   ", ""), {"saved": ("● saved", "yellow c_save"),
-                                    "changed": ("○ save", "claude_hi bold c_save"),
-                                    "none": ("○ save", "faint c_save")}[state]]
         if self._flash:
             parts = [("✗ ", "sym red"), (self._flash[0], "red bold"), ("    ", "")] + parts
+        return parts
+
+    def _preset_parts(self):
+        """Save this song's settings, reset them, render the saved preset (3.4)."""
+        state = self._preset_state()
+        if not state:
+            return []
+        parts = [{"saved": ("● saved", "yellow c_save"),
+                  "changed": ("○ save", "claude_hi bold c_save"),
+                  "none": ("○ save", "faint c_save")}[state],
+                 ("  ", ""), ("reset", ("claude_hi" if self._can_reset() else "faint") + " c_reset")]
+        if self.current in self.presets:
+            parts += [("  ", ""), ("render", ("faint" if self.render_job else "blue") + " c_render")]
         return parts
 
     # ---- loops ---------------------------------------------------------- #
@@ -9225,6 +10511,8 @@ class Muzak(tk.Tk):
                                   "mini_pos": self.mini_pos,
                                   "export_choice": self.export_choice, "font": self.font_pick,
                                   "font_sizes": self.font_sizes,
+                                  "fx_controls": self.fx_shown,
+                                  "visualizer": self.vis_index,
                                   "experimental": {"bpmmatch": self.exp["bpmmatch"],
                                                    "flow": self.exp["flow"]}})
 

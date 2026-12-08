@@ -1,11 +1,16 @@
 package com.muzakk.player
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
 import android.media.AudioManager
 import android.net.Uri
@@ -14,20 +19,29 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.speech.RecognizerIntent
+import android.text.InputType
 import android.text.TextUtils
 import android.util.DisplayMetrics
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.AbsListView
 import android.widget.BaseAdapter
+import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
+import android.widget.ScrollView
 import android.widget.SectionIndexer
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -42,6 +56,10 @@ import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
+import org.json.JSONArray
+import java.io.File
+import java.io.FileOutputStream
+import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.max
 import kotlin.math.min
@@ -67,6 +85,19 @@ class SettingsS : Screen()
 class NowS : Screen()
 class ActionsS(val label: CharSequence, val build: () -> List<Row>) : Screen()
 
+// 1.5
+class SearchS(val query: String, val req: Int) : Screen() {
+    var local: List<Track> = emptyList()
+    var yt: List<YtSong>? = null
+    var error: String? = null
+}
+class YtHistoryS : Screen()
+class ThemesS : Screen()
+class AdjustS(val key: String, val label: String) : Screen()
+class BackgroundS : Screen()
+class ExtrasS : Screen()
+class VisS : Screen()
+
 class Row(
     val title: String,
     val color: Int,
@@ -75,7 +106,7 @@ class Row(
     val rightColor: Int = Pal.faint,
     val chevron: Boolean = false,
     val num: String? = null,
-    val trackId: Long = -1,
+    val key: String? = null,          // media id of a song row ("123" or "yt:<id>")
     val section: String? = null,
     val enabled: Boolean = true,
     val onLong: (() -> Unit)? = null,
@@ -92,6 +123,7 @@ class MainActivity : ComponentActivity() {
 
     private val ui = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor()
+    private val net = Executors.newFixedThreadPool(2)
     private val prefs by lazy { getSharedPreferences("muzakk", MODE_PRIVATE) }
     private val audio by lazy { getSystemService(AUDIO_SERVICE) as AudioManager }
 
@@ -103,22 +135,36 @@ class MainActivity : ComponentActivity() {
     private var scanning = false
 
     private var shuffle = false
-    private var order: List<Long> = emptyList()   // un-shuffled play context
-    private var queued = 0                         // user-queued items right after current
+    private var order: List<String> = emptyList()   // un-shuffled play context (media ids)
+    private var queued = 0                           // user-queued items right after current
     private var lastIndex = -1
     private var verb = VERBS.random()
     private var frame = 0
     private var flashUntil = 0L
     private var started = false
+    private var searchReq = 0
+    private var downloading = HashMap<String, Float>()   // yt key -> progress
+    private val yts = HashMap<String, YtSong>()          // every YouTube song we know of
+    private val ytTracks = HashMap<String, Track>()
 
     private val stack = ArrayList<Screen>()
     private var rows: List<Row> = emptyList()
 
     // views
+    private lateinit var frameRoot: FrameLayout
+    private lateinit var bgImage: ImageView
     private lateinit var root: LinearLayout
+    private lateinit var head: LinearLayout
     private lateinit var headStar: StarView
     private lateinit var headText: TextView
+    private lateinit var cmdBar: LinearLayout
+    private lateinit var cmdEdit: EditText
+    private lateinit var mic: MicButton
     private lateinit var list: ListView
+    private lateinit var panel: ScrollView
+    private lateinit var visBox: LinearLayout
+    private lateinit var visView: VisualizerView
+    private lateinit var visName: TextView
     private lateinit var nowBox: LinearLayout
     private lateinit var nowCount: TextView
     private lateinit var nowStar: StarView
@@ -132,6 +178,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var btnPlay: CtlButton
     private lateinit var nowShuffle: TextView
     private lateinit var nowRepeat: TextView
+    private lateinit var nowFx: TextView
     private lateinit var volBar: SegBar
     private lateinit var volPct: TextView
     private lateinit var nowUpNext: TextView
@@ -141,6 +188,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var miniBtn: CtlButton
     private lateinit var miniBar: SegBar
     private lateinit var spacer: View
+    private val chrome = ArrayList<View>()      // hidden while the visualizer is full screen
+    private var fullScreen = false
 
     private val audioPerm =
         if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_AUDIO
@@ -150,10 +199,28 @@ class MainActivity : ComponentActivity() {
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
             if (hasAudio()) scan()
             rebuildRows()
+            pendingDownload?.let { s -> pendingDownload = null; if (canWrite()) download(s) }
         }
 
+    private val voice = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+        mic.listening = false
+        val text = r.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+        if (r.resultCode == RESULT_OK && !text.isNullOrBlank()) {
+            cmdEdit.setText(text)
+            runQuery(text)
+        }
+    }
+
+    private val pickPicture = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) setPicture(uri)
+    }
+
+    private var pendingDownload: YtSong? = null
+
     private val back = object : OnBackPressedCallback(false) {
-        override fun handleOnBackPressed() = pop()
+        override fun handleOnBackPressed() {
+            if (fullScreen) setFull(false) else pop()
+        }
     }
 
     // ======================================================================= //
@@ -161,6 +228,10 @@ class MainActivity : ComponentActivity() {
     // ======================================================================= //
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Pal.apply(prefs.getString("theme", Pal.DEFAULT_THEME) ?: Pal.DEFAULT_THEME)
+        val picture = loadPicture()
+        if (picture != null) Pal.pictured()
+
         WindowCompat.setDecorFitsSystemWindows(window, false)
         @Suppress("DEPRECATION")
         run {
@@ -169,18 +240,25 @@ class MainActivity : ComponentActivity() {
         }
         if (Build.VERSION.SDK_INT >= 29) window.isNavigationBarContrastEnforced = false
         WindowInsetsControllerCompat(window, window.decorView).apply {
-            isAppearanceLightStatusBars = false
-            isAppearanceLightNavigationBars = false
+            isAppearanceLightStatusBars = Pal.light()
+            isAppearanceLightNavigationBars = Pal.light()
         }
+        window.setBackgroundDrawable(ColorDrawable(Pal.bg))
 
         shuffle = prefs.getBoolean("shuffle", false)
-        order = ids(prefs.getString("order", ""))
+        order = keys(prefs.getString("order", ""))
         queued = prefs.getInt("queued", 0)
+        loadYtKnown()
 
-        build()
-        setContentView(root)
+        build(picture)
+        setContentView(frameRoot)
         onBackPressedDispatcher.addCallback(this, back)
         stack += RootS()
+        when (prefs.getString("reopen", null)) {          // after a theme / picture change
+            "themes" -> { stack += SettingsS(); stack += ThemesS() }
+            "background" -> { stack += SettingsS(); stack += BackgroundS() }
+        }
+        prefs.edit().remove("reopen").apply()
         if (intent?.getBooleanExtra(EXTRA_NOW, false) == true) stack += NowS()
         render()
 
@@ -201,6 +279,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (intent.getBooleanExtra(EXTRA_NOW, false) && stack.last() !is NowS) {
+            if (fullScreen) setFull(false)
             while (stack.last() is ActionsS) stack.removeAt(stack.lastIndex)
             push(NowS())
         }
@@ -212,12 +291,14 @@ class MainActivity : ComponentActivity() {
         connect()
         if (hasAudio()) scan()
         ui.post(tick)
+        if (stack.last() is VisS) visView.start()
     }
 
     override fun onStop() {
         save()
         started = false
         ui.removeCallbacks(tick)
+        visView.stop()
         future?.let { MediaController.releaseFuture(it) }
         future = null
         ctl = null
@@ -226,6 +307,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         io.shutdown()
+        net.shutdown()
         super.onDestroy()
     }
 
@@ -233,6 +315,8 @@ class MainActivity : ComponentActivity() {
         ContextCompat.checkSelfPermission(this, p) == PackageManager.PERMISSION_GRANTED
 
     private fun hasAudio() = granted(audioPerm)
+
+    private fun canWrite() = Build.VERSION.SDK_INT >= 29 || granted(Manifest.permission.WRITE_EXTERNAL_STORAGE)
 
     private fun requestAudio() {
         if (prefs.getBoolean("askedAudio", false) && !shouldShowRequestPermissionRationale(audioPerm)) {
@@ -275,9 +359,10 @@ class MainActivity : ComponentActivity() {
         val c = ctl ?: return
         if (!libLoaded || c.mediaItemCount > 0) return
         c.repeatMode = prefs.getInt("repeat", Player.REPEAT_MODE_OFF)
-        val saved = ids(prefs.getString("queue", "")).filter { it in lib.tracks }
+        val saved = keys(prefs.getString("queue", "")).filter { known(it) }
         if (saved.isEmpty()) return
-        val idx = saved.indexOf(prefs.getLong("curId", -1))
+        val cur = prefs.getString("curKey", null) ?: prefs.getLong("curId", -1).toString()
+        val idx = saved.indexOf(cur)
         c.setMediaItems(saved.map(::item), max(0, idx), if (idx >= 0) prefs.getLong("pos", 0) else 0L)
         c.prepare()
         lastIndex = c.currentMediaItemIndex
@@ -290,28 +375,51 @@ class MainActivity : ComponentActivity() {
             .putString("order", order.joinToString(","))
             .putInt("queued", queued)
         ctl?.let { c ->
-            e.putString("queue", timeline().joinToString(","))
-                .putLong("curId", curId())
+            val tl = timeline()
+            e.putString("queue", tl.joinToString(","))
+                .putString("curKey", curKey())
                 .putLong("pos", c.currentPosition)
                 .putInt("repeat", c.repeatMode)
+            val known = JSONArray()
+            (tl + order).filter { it.startsWith("yt:") }.distinct().mapNotNull { yts[it] }.forEach { known.put(it.toJson()) }
+            e.putString("ytknown", known.toString())
         }
         e.apply()
     }
 
-    private fun ids(s: String?): List<Long> =
-        s?.split(',')?.mapNotNull { it.toLongOrNull() } ?: emptyList()
-
-    private fun timeline(): List<Long> {
-        val c = ctl ?: return emptyList()
-        return (0 until c.mediaItemCount).mapNotNull { c.getMediaItemAt(it).mediaId.toLongOrNull() }
+    private fun loadYtKnown() {
+        val a = try { JSONArray(prefs.getString("ytknown", "[]") ?: "[]") } catch (e: Exception) { JSONArray() }
+        for (i in 0 until a.length()) a.optJSONObject(i)?.let(YtSong::fromJson)?.let(::addYt)
+        Yt.history(this).forEach(::addYt)
     }
 
-    private fun curId(): Long = ctl?.currentMediaItem?.mediaId?.toLongOrNull() ?: -1
+    private fun addYt(s: YtSong) {
+        yts[s.key] = s
+        ytTracks[s.key] = Track(-1, s.title, s.artist.ifEmpty { "YouTube" }, s.artist, "YouTube", 0, 0, s.lengthMs)
+    }
+
+    /** Media ids, comma separated ("123" = a song on the phone, "yt:<id>" = YouTube). */
+    private fun keys(s: String?): List<String> =
+        s?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() } ?: emptyList()
+
+    private fun known(k: String) = track(k) != null
+
+    private fun track(k: String): Track? =
+        if (k.startsWith("yt:")) ytTracks[k] else k.toLongOrNull()?.let { lib.tracks[it] }
+
+    private fun keyOf(t: Track) = t.id.toString()
+
+    private fun timeline(): List<String> {
+        val c = ctl ?: return emptyList()
+        return (0 until c.mediaItemCount).map { c.getMediaItemAt(it).mediaId }
+    }
+
+    private fun curKey(): String? = ctl?.currentMediaItem?.mediaId
 
     private fun curTrack(): Track? {
         val c = ctl ?: return null
         val item = c.currentMediaItem ?: return null
-        item.mediaId.toLongOrNull()?.let { id -> lib.tracks[id]?.let { return it } }
+        track(item.mediaId)?.let { return it }
         val m = item.mediaMetadata
         return Track(
             -1, m.title?.toString() ?: "", m.albumArtist?.toString() ?: m.artist?.toString() ?: "",
@@ -322,18 +430,19 @@ class MainActivity : ComponentActivity() {
     private fun trackAt(i: Int): Track? {
         val c = ctl ?: return null
         if (i < 0 || i >= c.mediaItemCount) return null
-        return c.getMediaItemAt(i).mediaId.toLongOrNull()?.let { lib.tracks[it] }
+        return track(c.getMediaItemAt(i).mediaId)
     }
 
-    private fun item(id: Long): MediaItem {
-        val t = lib.tracks[id]
+    private fun item(k: String): MediaItem {
+        val t = track(k)
         val meta = MediaMetadata.Builder()
         if (t != null) {
             meta.setTitle(t.title).setArtist(t.shownArtist).setAlbumTitle(t.album)
                 .setAlbumArtist(t.artist).setTrackNumber(t.track)
         }
-        return MediaItem.Builder().setMediaId(id.toString()).setUri(trackUri(id))
-            .setMediaMetadata(meta.build()).build()
+        val uri = if (k.startsWith("yt:")) Uri.parse("${Yt.SCHEME}://${k.removePrefix("yt:")}")
+        else trackUri(k.toLong())
+        return MediaItem.Builder().setMediaId(k).setUri(uri).setMediaMetadata(meta.build()).build()
     }
 
     private val listener = object : Player.Listener {
@@ -347,6 +456,7 @@ class MainActivity : ComponentActivity() {
             }
             lastIndex = i
             verb = VERBS.random()
+            mediaItem?.mediaId?.let { k -> yts[k]?.let { Yt.remember(this@MainActivity, it) } }
             refreshList()
         }
 
@@ -375,7 +485,7 @@ class MainActivity : ComponentActivity() {
     // Playback actions
     // ======================================================================= //
     /** Play [ids] starting at [start] (-1 = random). The list becomes the play context. */
-    private fun playIds(ids: List<Long>, start: Int, shuffleOn: Boolean? = null) {
+    private fun playIds(ids: List<String>, start: Int, shuffleOn: Boolean? = null) {
         val c = ctl ?: run { flash("Player is starting, try again", Pal.yellow); return }
         if (ids.isEmpty()) return
         if (shuffleOn != null) shuffle = shuffleOn
@@ -389,14 +499,14 @@ class MainActivity : ComponentActivity() {
         c.prepare()
         c.play()
         saveScroll()
-        while (stack.last() is ActionsS) stack.removeAt(stack.lastIndex)
+        while (stack.last() is ActionsS || stack.last() is AdjustS) stack.removeAt(stack.lastIndex)
         if (stack.last() !is NowS) stack += NowS()
         render()
         save()
     }
 
     /** "Play Next" inserts right after the current song; "Add to Up Next" after the queue. */
-    private fun enqueue(ids: List<Long>, next: Boolean) {
+    private fun enqueue(ids: List<String>, next: Boolean) {
         val c = ctl ?: return
         if (ids.isEmpty()) return
         if (c.mediaItemCount == 0) {
@@ -413,7 +523,7 @@ class MainActivity : ComponentActivity() {
         val c = ctl ?: return
         when {
             c.mediaItemCount == 0 ->
-                if (lib.all.isNotEmpty()) playIds(lib.all.map { it.id }, -1, true)
+                if (lib.all.isNotEmpty()) playIds(lib.all.map(::keyOf), -1, true)
             c.playbackState == Player.STATE_ENDED -> {
                 c.seekToDefaultPosition(0); c.play()
             }
@@ -433,10 +543,10 @@ class MainActivity : ComponentActivity() {
             val cur = c.currentMediaItemIndex
             val curId = ids[cur]
             val q = ids.subList(min(ids.size, cur + 1), min(ids.size, cur + 1 + queued)).toSet()
-            val base = order.filter { it in lib.tracks }.ifEmpty { ids }
+            val base = order.filter { known(it) }.ifEmpty { ids }
             val bi = base.indexOf(curId)
-            val before: List<Long>
-            val after: List<Long>
+            val before: List<String>
+            val after: List<String>
             if (on) {
                 before = emptyList()
                 after = base.filter { it != curId && it !in q }.shuffled()
@@ -479,6 +589,91 @@ class MainActivity : ComponentActivity() {
         if (c.mediaItemCount == 0 || c.playbackState == Player.STATE_ENDED) return 0
         return if (c.playWhenReady && c.playbackState != Player.STATE_IDLE) 1 else 2
     }
+
+    // ======================================================================= //
+    // Search (the command bar works like the desktop's /play)
+    // ======================================================================= //
+    private fun hideKeyboard() {
+        (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(cmdEdit.windowToken, 0)
+        cmdEdit.clearFocus()
+    }
+
+    private fun startVoice() {
+        val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            .putExtra(RecognizerIntent.EXTRA_PROMPT, "Say a song, an artist or an album")
+        try {
+            mic.listening = true
+            voice.launch(i)
+        } catch (e: ActivityNotFoundException) {
+            mic.listening = false
+            flash("No voice recognition on this phone", Pal.red)
+        }
+    }
+
+    private fun norm(s: String) = s.lowercase(Locale.ROOT)
+
+    /** Library first (every word must match title, artist or album), else YouTube. */
+    private fun runQuery(text: String) {
+        val q = text.trim().removePrefix("/play").trim()
+        if (q.isEmpty()) return
+        hideKeyboard()
+        val words = norm(q).split(Regex("\\s+")).filter { it.isNotEmpty() }
+        val local = if (Yt.idFromLink(q) != null) emptyList() else lib.all.filter { t ->
+            val hay = "${t.kTitle} ${norm(t.shownArtist)} ${t.kArtist} ${t.kAlbum}"
+            words.all { it in hay }
+        }
+        val req = ++searchReq
+        val s = SearchS(q, req)
+        s.local = local
+        if (fullScreen) setFull(false)
+        while (stack.size > 1 && (stack.last() is SearchS || stack.last() is ActionsS)) stack.removeAt(stack.lastIndex)
+        push(s)
+        if (local.isNotEmpty()) playIds(local.map(::keyOf), 0, false)
+        net.execute {
+            val res = try { Yt.search(q) } catch (e: Exception) { null }
+            val err = if (res == null) "YouTube search failed - check the connection" else null
+            ui.post {
+                if (isDestroyed) return@post
+                res?.forEach(::addYt)
+                s.yt = res ?: emptyList(); s.error = err
+                if (local.isEmpty() && req == searchReq) {
+                    if (!res.isNullOrEmpty()) playIds(res.map { it.key }, 0, false)
+                    else flash(err ?: "Nothing found for \"$q\"", Pal.red)
+                }
+                if (stack.last() === s) rebuildRows()
+            }
+        }
+    }
+
+    private fun download(s: YtSong) {
+        if (s.key in downloading) return
+        if (!canWrite()) {
+            pendingDownload = s
+            permLauncher.launch(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE)); return
+        }
+        downloading[s.key] = 0f
+        flash("Downloading ${s.title}", Pal.green)
+        val app = applicationContext
+        net.execute {
+            val err = try {
+                Yt.download(app, s) { f -> ui.post { downloading[s.key] = f; updateHeader() } }
+                null
+            } catch (e: Exception) {
+                e.message ?: e.javaClass.simpleName
+            }
+            ui.post {
+                downloading.remove(s.key)
+                if (err == null) {
+                    flash("Saved to Music/${Yt.FOLDER}: ${s.title}", Pal.green)
+                    scan()
+                } else flash("Download failed: $err", Pal.red)
+                refreshList()
+            }
+        }
+    }
+
+    private fun isDownloaded(k: String) = k in Yt.downloads(this)
 
     // ======================================================================= //
     // Library
@@ -540,8 +735,13 @@ class MainActivity : ComponentActivity() {
 
     /** Rebuild the current screen's rows, keeping the scroll position. */
     private fun rebuildRows() {
-        if (stack.last() is NowS) {
+        val s = stack.last()
+        if (s is NowS) {
             refreshNow(); updateHeader(); return
+        }
+        if (s is VisS) return
+        if (s is AdjustS || s is BackgroundS || s is ExtrasS) {
+            render(); return
         }
         saveScroll()
         render()
@@ -549,25 +749,50 @@ class MainActivity : ComponentActivity() {
 
     private fun refreshList() {
         val s = stack.last()
-        if (s is RootS || s is UpNextS) rebuildRows()
+        if (s is RootS || s is UpNextS || s is SearchS || s is YtHistoryS) rebuildRows()
         else (list.adapter as? BaseAdapter)?.notifyDataSetChanged()
     }
 
     private fun render() {
         val s = stack.last()
-        back.isEnabled = stack.size > 1
+        back.isEnabled = stack.size > 1 || fullScreen
         updateHeader()
-        if (s is NowS) {
-            list.visibility = View.GONE
-            nowBox.visibility = View.VISIBLE
-        } else {
-            nowBox.visibility = View.GONE
-            list.visibility = View.VISIBLE
-            rows = buildRows(s)
-            list.isFastScrollEnabled = false
-            list.adapter = RowAdapter(rows)
-            list.isFastScrollEnabled = rows.size > 60
-            list.setSelectionFromTop(min(s.pos, max(0, rows.size - 1)), s.top)
+        list.visibility = View.GONE
+        nowBox.visibility = View.GONE
+        panel.visibility = View.GONE
+        visBox.visibility = View.GONE
+        if (s !is VisS) {
+            visView.stop()
+            window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        when (s) {
+            is NowS -> nowBox.visibility = View.VISIBLE
+            is VisS -> {
+                visBox.visibility = View.VISIBLE
+                window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                visName.text = visView.name
+                visView.start()
+            }
+            is AdjustS, is BackgroundS, is ExtrasS -> {
+                panel.removeAllViews()
+                panel.addView(
+                    when (s) {
+                        is AdjustS -> adjustPanel(s)
+                        is BackgroundS -> backgroundPanel()
+                        else -> extrasPanel()
+                    }
+                )
+                panel.scrollTo(0, 0)
+                panel.visibility = View.VISIBLE
+            }
+            else -> {
+                list.visibility = View.VISIBLE
+                rows = buildRows(s)
+                list.isFastScrollEnabled = false
+                list.adapter = RowAdapter(rows)
+                list.isFastScrollEnabled = rows.size > 60
+                list.setSelectionFromTop(min(s.pos, max(0, rows.size - 1)), s.top)
+            }
         }
         refreshNow()
         refreshMini()
@@ -587,7 +812,7 @@ class MainActivity : ComponentActivity() {
             Row(
                 a, Pal.cyan, chevron = true, section = sec(a),
                 sub = rich { add("${plural(albums, "album")}  ${Glyph.dot}  ${plural(songs.size, "song")}", Pal.faint) },
-                onLong = { collectionActions(rich { add(a, Pal.cyan) }, songs.map { it.id }) },
+                onLong = { collectionActions(rich { add(a, Pal.cyan) }, songs.map(::keyOf)) },
             ) { push(ArtistS(a)) }
         }
         is ArtistS -> {
@@ -595,14 +820,14 @@ class MainActivity : ComponentActivity() {
             val out = ArrayList<Row>()
             out += Row(
                 "All Songs", Pal.claude, right = "${songs.size}", chevron = true,
-                onLong = { collectionActions(rich { add(s.artist, Pal.cyan) }, songs.map { it.id }) },
+                onLong = { collectionActions(rich { add(s.artist, Pal.cyan) }, songs.map(::keyOf)) },
             ) { push(ArtistSongsS(s.artist)) }
             for (key in lib.albumsOf[s.artist].orEmpty()) {
                 val tr = lib.byAlbum[key].orEmpty()
                 out += Row(
                     key.second, Pal.purple, chevron = true,
                     sub = rich { add("${plural(tr.size, "song")}  ${Glyph.dot}  ${fmtTime(tr.sumOf { it.lengthMs })}", Pal.faint) },
-                    onLong = { collectionActions(rich { add(key.second, Pal.purple) }, tr.map { it.id }) },
+                    onLong = { collectionActions(rich { add(key.second, Pal.purple) }, tr.map(::keyOf)) },
                 ) { push(AlbumS(key.first, key.second)) }
             }
             out
@@ -612,7 +837,7 @@ class MainActivity : ComponentActivity() {
             Row(
                 key.second, Pal.purple, chevron = true, section = sec(key.second),
                 sub = rich { add(key.first, Pal.cyan) },
-                onLong = { collectionActions(rich { add(key.second, Pal.purple) }, tr.map { it.id }) },
+                onLong = { collectionActions(rich { add(key.second, Pal.purple) }, tr.map(::keyOf)) },
             ) { push(AlbumS(key.first, key.second)) }
         }
         is AlbumS -> trackRows(lib.byAlbum[s.artist to s.album].orEmpty(), MODE_ALBUM)
@@ -620,6 +845,9 @@ class MainActivity : ComponentActivity() {
         is SongsS -> trackRows(lib.byTitle, MODE_SONGS)
         is UpNextS -> upNextRows()
         is SettingsS -> settingsRows()
+        is SearchS -> searchRows(s)
+        is YtHistoryS -> ytRows(Yt.history(this), "No YouTube songs yet. Search for one in the bar above.")
+        is ThemesS -> themeRows()
         is ActionsS -> s.build()
         else -> emptyList()
     }
@@ -629,7 +857,7 @@ class MainActivity : ComponentActivity() {
         if (!hasAudio()) {
             out += Row(
                 "Allow access to music", Pal.yellow,
-                sub = rich { add("needed to find your MP3 and FLAC files", Pal.faint) },
+                sub = rich { add("needed to find your music files", Pal.faint) },
             ) { requestAudio() }
         }
         curTrack()?.let { t ->
@@ -642,8 +870,10 @@ class MainActivity : ComponentActivity() {
         out += Row("Albums", Pal.purple, right = "${lib.albums.size}", chevron = true) { push(AlbumsS()) }
         out += Row("Songs", Pal.fg, right = "${lib.all.size}", chevron = true) { push(SongsS()) }
         out += Row("Shuffle Songs", Pal.green) {
-            if (lib.all.isNotEmpty()) playIds(lib.all.map { it.id }, -1, true)
+            if (lib.all.isNotEmpty()) playIds(lib.all.map(::keyOf), -1, true)
         }
+        val hist = Yt.history(this).size
+        out += Row("YouTube History", Pal.red, right = if (hist > 0) "$hist" else null, chevron = true) { push(YtHistoryS()) }
         val c = ctl
         val upcoming = if (c != null && c.mediaItemCount > 0) c.mediaItemCount - c.currentMediaItemIndex - 1 else 0
         out += Row(
@@ -651,18 +881,20 @@ class MainActivity : ComponentActivity() {
             right = if (queued > 0) "$queued queued" else if (upcoming > 0) "$upcoming" else null,
             rightColor = if (queued > 0) Pal.pink else Pal.faint,
         ) { push(UpNextS()) }
+        out += Row("Start Visualizer", Pal.blue, chevron = true,
+            sub = rich { add("10 visualizers  ${Glyph.dot}  tap for full screen", Pal.faint) }) { push(VisS()) }
         out += Row("Settings", Pal.dim, chevron = true) { push(SettingsS()) }
         if (libLoaded && lib.all.isEmpty() && hasAudio()) {
             out += Row(
-                "No MP3 or FLAC files found.", Pal.dim, enabled = false,
-                sub = rich { add("Copy music onto the phone (e.g. the Music folder), then Settings › Rescan.", Pal.faint) },
+                "No music files found.", Pal.dim, enabled = false,
+                sub = rich { add("Copy music onto the phone (e.g. the Music folder), or search YouTube above.", Pal.faint) },
             )
         }
         return out
     }
 
     private fun trackRows(tracks: List<Track>, mode: Int): List<Row> {
-        val ids = tracks.map { it.id }
+        val ids = tracks.map(::keyOf)
         val out = ArrayList<Row>(tracks.size + 1)
         if (tracks.size > 1) {
             out += Row(
@@ -680,10 +912,52 @@ class MainActivity : ComponentActivity() {
                 } else null,
                 right = fmtTime(t.lengthMs), rightColor = Pal.yellow,
                 num = if (mode == MODE_ALBUM && t.track > 0) "${t.track}" else null,
-                trackId = t.id,
+                key = keyOf(t),
                 section = if (mode == MODE_SONGS) sec(t.title) else null,
                 onLong = { trackActions(t, ids, i) },
             ) { playIds(ids, i) }
+        }
+        return out
+    }
+
+    private fun ytRow(s: YtSong, ids: List<String>, i: Int): Row {
+        val dl = downloading[s.key]
+        return Row(
+            s.title, Pal.fg,
+            sub = rich {
+                add("${Glyph.yt} ", Pal.red); add(s.artist.ifEmpty { "YouTube" }, Pal.pink)
+                when {
+                    dl != null -> add("  downloading ${(dl * 100).roundToInt()}%", Pal.green)
+                    isDownloaded(s.key) -> add("  downloaded", Pal.green)
+                }
+            },
+            right = fmtTime(s.lengthMs), rightColor = Pal.yellow, key = s.key,
+            onLong = { ytActions(s, ids, i) },
+        ) { playIds(ids, i) }
+    }
+
+    private fun ytRows(songs: List<YtSong>, empty: String): List<Row> {
+        if (songs.isEmpty()) return listOf(Row(empty, Pal.dim, enabled = false))
+        val ids = songs.map { it.key }
+        return songs.mapIndexed { i, s -> ytRow(s, ids, i) }
+    }
+
+    private fun searchRows(s: SearchS): List<Row> {
+        val out = ArrayList<Row>()
+        if (s.local.isNotEmpty()) {
+            out += Row("In your library", Pal.claude, enabled = false, right = "${s.local.size}")
+            out += trackRows(s.local, MODE_SONGS).filter { it.key != null }
+        }
+        out += Row("On YouTube", Pal.red, enabled = false, right = s.yt?.size?.toString())
+        val yt = s.yt
+        when {
+            yt == null -> out += Row("searching YouTube${Glyph.ell}", Pal.yellow, enabled = false)
+            s.error != null -> out += Row(s.error!!, Pal.red, enabled = false)
+            yt.isEmpty() -> out += Row("Nothing found", Pal.dim, enabled = false)
+            else -> {
+                val ids = yt.map { it.key }
+                yt.forEachIndexed { i, song -> out += ytRow(song, ids, i) }
+            }
         }
         return out
     }
@@ -706,14 +980,14 @@ class MainActivity : ComponentActivity() {
         }
         if (cur + 1 >= n) out += Row("End of the list", Pal.dim, enabled = false)
         for (i in cur + 1 until min(n, cur + 1 + 500)) {
-            val id = c.getMediaItemAt(i).mediaId.toLongOrNull() ?: continue
-            val t = lib.tracks[id] ?: continue
+            val id = c.getMediaItemAt(i).mediaId
+            val t = track(id) ?: continue
             val isQueued = i <= cur + queued
             out += Row(
-                t.title, Pal.fg, right = fmtTime(t.lengthMs), rightColor = Pal.yellow,
+                t.title, Pal.fg, right = fmtTime(t.lengthMs), rightColor = Pal.yellow, key = id,
                 sub = rich {
                     if (isQueued) add("queued  ", Pal.pink)
-                    add(t.shownArtist, Pal.cyan); add("  ${Glyph.dot}  ", Pal.faint); add(t.album, Pal.purple)
+                    add(t.shownArtist, Pal.cyan); add("  ${Glyph.dot}  ", Pal.faint); add(t.album, if (id.startsWith("yt:")) Pal.red else Pal.purple)
                 },
                 onLong = { upNextActions(i, id, t) },
             ) {
@@ -732,22 +1006,51 @@ class MainActivity : ComponentActivity() {
             "Repeat", Pal.fg, right = repeatName(),
             rightColor = if (repeatName() != "off") Pal.blue else Pal.faint,
         ) { cycleRepeat(); rebuildRows() },
+        Row("Theme", Pal.claude, right = Pal.name, rightColor = Pal.claudeHi, chevron = true) { push(ThemesS()) },
+        Row(
+            "Background", Pal.purple, chevron = true,
+            right = when { bgSetting() == null -> if (Pal.THEME_BACKGROUNDS[Pal.name] != null) "built-in" else "none"
+                bgSetting() == "" -> "none"; else -> "yours" },
+            sub = rich { add("picture and opacity", Pal.faint) },
+        ) { push(BackgroundS()) },
         Row(
             "Rescan library", Pal.yellow,
             sub = rich { add("pick up new or removed songs", Pal.faint) },
         ) { scan(announce = true) },
         Row(
+            "Downloads", Pal.green, enabled = false,
+            sub = rich { add("YouTube songs are saved in Music/${Yt.FOLDER}", Pal.faint) },
+        ),
+        Row(
             "${plural(lib.all.size, "song")}  ${Glyph.dot}  ${plural(lib.artists.size, "artist")}  ${Glyph.dot}  ${plural(lib.albums.size, "album")}",
             Pal.dim, enabled = false,
         ),
+        Row("Extras", Pal.pink, chevron = true, sub = rich { add("credits", Pal.faint) }) { push(ExtrasS()) },
         Row(
-            "Muzakk Player ${BuildConfig.VERSION_NAME}", Pal.faint, enabled = false,
-            sub = rich { add("gapless MP3 + FLAC", Pal.faint) },
+            "Muzakk Player ${BuildConfig.VERSION_NAME.removeSuffix(".0")}", Pal.faint, enabled = false,
+            sub = rich { add("gapless playback  ${Glyph.dot}  YouTube  ${Glyph.dot}  visualizers", Pal.faint) },
         ),
     )
 
+    private fun themeRows(): List<Row> = Pal.THEMES.map { name ->
+        val on = name == Pal.name
+        val sw = Pal.swatches(name)
+        Row(
+            (if (on) "${Glyph.on} " else "${Glyph.off} ") + name, if (on) Pal.claudeHi else Pal.fg,
+            sub = rich {
+                for (c in sw) add("██", c)
+                if (Pal.THEME_BACKGROUNDS[name] != null) add("  with picture", Pal.faint)
+            },
+        ) {
+            if (!on) {
+                prefs.edit().putString("theme", name).putString("reopen", "themes").apply()
+                recreate()
+            }
+        }
+    }
+
     // ---- long-press menus ----------------------------------------------------- //
-    private fun collectionActions(label: CharSequence, ids: List<Long>) {
+    private fun collectionActions(label: CharSequence, ids: List<String>) {
         push(ActionsS(label) {
             val out = ArrayList<Row>()
             out += Row("Play", Pal.green) { playIds(ids, if (shuffle) -1 else 0) }
@@ -762,16 +1065,27 @@ class MainActivity : ComponentActivity() {
         })
     }
 
-    private fun trackActions(t: Track, ids: List<Long>, i: Int) {
+    private fun adjustRow(key: String, title: String) = Row(
+        "Adjust preferences", Pal.blue, chevron = true,
+        sub = rich {
+            val p = Fx.preset(this@MainActivity, key)
+            if (p != null) { add("${Glyph.on} ", Pal.yellow); add(p.summary(), Pal.faint) }
+            else add("speed, reverb, pitch, bass, treble", Pal.faint)
+        },
+    ) { push(AdjustS(key, title)) }
+
+    private fun trackActions(t: Track, ids: List<String>, i: Int) {
+        val k = keyOf(t)
         push(ActionsS(rich { add(t.title, Pal.fg) }) {
             listOf(
                 Row("Play", Pal.green) { playIds(ids, i) },
                 Row("Play Next", Pal.pink) {
-                    enqueue(listOf(t.id), true); pop(); flash("Playing next: ${t.title}", Pal.pink)
+                    enqueue(listOf(k), true); pop(); flash("Playing next: ${t.title}", Pal.pink)
                 },
                 Row("Add to Up Next", Pal.pink) {
-                    enqueue(listOf(t.id), false); pop(); flash("Queued: ${t.title}", Pal.pink)
+                    enqueue(listOf(k), false); pop(); flash("Queued: ${t.title}", Pal.pink)
                 },
+                adjustRow(k, t.title),
                 Row("Go to Album", Pal.purple, sub = rich { add(t.album, Pal.faint) }, chevron = true) {
                     replaceTop(AlbumS(t.artist, t.album))
                 },
@@ -782,16 +1096,41 @@ class MainActivity : ComponentActivity() {
         })
     }
 
-    private fun upNextActions(i: Int, id: Long, t: Track) {
+    private fun ytActions(s: YtSong, ids: List<String>, i: Int) {
+        push(ActionsS(rich { add(s.title, Pal.fg) }) {
+            val out = arrayListOf(
+                Row("Play", Pal.green) { playIds(ids, i) },
+                Row("Play Next", Pal.pink) {
+                    enqueue(listOf(s.key), true); pop(); flash("Playing next: ${s.title}", Pal.pink)
+                },
+                Row("Add to Up Next", Pal.pink) {
+                    enqueue(listOf(s.key), false); pop(); flash("Queued: ${s.title}", Pal.pink)
+                },
+                adjustRow(s.key, s.title),
+            )
+            when {
+                s.key in downloading -> out += Row("Downloading${Glyph.ell}", Pal.green, enabled = false)
+                isDownloaded(s.key) -> out += Row("Downloaded", Pal.green, enabled = false,
+                    sub = rich { add("in Music/${Yt.FOLDER}", Pal.faint) })
+                else -> out += Row("Download", Pal.green, sub = rich { add("to Music/${Yt.FOLDER}", Pal.faint) }) {
+                    pop(); download(s)
+                }
+            }
+            out
+        })
+    }
+
+    private fun upNextActions(i: Int, id: String, t: Track) {
         push(ActionsS(rich { add(t.title, Pal.fg) }) {
             listOf(
                 Row("Play Now", Pal.green) {
                     pop()
                     ctl?.let { c -> c.seekTo(i, 0); c.play() }
                 },
+                adjustRow(id, t.title),
                 Row("Remove from Up Next", Pal.red) {
                     val c = ctl
-                    if (c != null && i < c.mediaItemCount && c.getMediaItemAt(i).mediaId == id.toString()) {
+                    if (c != null && i < c.mediaItemCount && c.getMediaItemAt(i).mediaId == id) {
                         if (i <= c.currentMediaItemIndex + queued) queued = max(0, queued - 1)
                         c.removeMediaItem(i)
                         save()
@@ -800,6 +1139,262 @@ class MainActivity : ComponentActivity() {
                 },
             )
         })
+    }
+
+    // ======================================================================= //
+    // Panels: adjust preferences, background, extras
+    // ======================================================================= //
+    private fun panelColumn() = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(20), dp(14), dp(20), dp(20))
+    }
+
+    private fun textButton(label: String, color: Int, enabled: Boolean = true, onTap: () -> Unit) =
+        text(15f, if (enabled) color else Pal.faint, bold = true).apply {
+            this.text = label
+            gravity = Gravity.CENTER
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            background = StateListDrawable().apply {
+                addState(intArrayOf(android.R.attr.state_pressed), round(Pal.curBg, if (enabled) color else Pal.line))
+                addState(intArrayOf(), round(Pal.btn, if (enabled) color else Pal.line))
+            }
+            isEnabled = enabled
+            setOnClickListener { onTap() }
+        }
+
+    private fun round(fill: Int, stroke: Int) = GradientDrawable().apply {
+        setColor(fill); cornerRadius = dp(6).toFloat(); setStroke(max(1, dp(1)), stroke)
+    }
+
+    private class FxDef(val name: String, val lo: Float, val hi: Float, val step: Float, val color: () -> Int)
+
+    private val fxDefs = listOf(
+        FxDef("speed", 0.3f, 2f, 0.05f) { Pal.cyan },
+        FxDef("reverb", 0f, 2f, 0.1f) { Pal.purple },
+        FxDef("pitch", -12f, 12f, 1f) { Pal.green },
+        FxDef("bass", -12f, 12f, 1f) { Pal.yellow },
+        FxDef("treble", -12f, 12f, 1f) { Pal.blue },
+    )
+
+    private fun FxValues.get(i: Int) = when (i) { 0 -> speed; 1 -> reverb; 2 -> pitch; 3 -> bass; else -> treble }
+    private fun FxValues.with(i: Int, v: Float) = when (i) {
+        0 -> copy(speed = v); 1 -> copy(reverb = v); 2 -> copy(pitch = v); 3 -> copy(bass = v); else -> copy(treble = v)
+    }
+
+    private fun fxText(i: Int, v: Float) = when (i) {
+        0 -> "%.2fx".format(v)
+        1 -> if (v == 0f) "off" else "${(v * 100).roundToInt()}%"
+        2 -> if (v == 0f) "0" else "%+d".format(v.roundToInt())
+        else -> if (v == 0f) "0 dB" else "%+d dB".format(v.roundToInt())
+    }
+
+    private val drafts = HashMap<String, FxValues>()
+
+    /** "Adjust preferences": the song's speed, reverb, pitch, bass and treble. */
+    private fun adjustPanel(s: AdjustS): View {
+        val playing = curKey() == s.key
+        val saved = Fx.preset(this, s.key)
+        var v = drafts[s.key] ?: if (playing) Fx.current else (saved ?: FxValues())
+        val col = panelColumn()
+        col.addView(text(20f, Pal.white, bold = true).apply { text = s.label; maxLines = 2; ellipsize = TextUtils.TruncateAt.END })
+        val note = text(13f, Pal.dim).apply {
+            text = if (playing) "Playing now: changes are heard right away. Save keeps them for this song."
+            else "Save keeps these for this song; it starts with them every time it plays."
+        }
+        col.addView(note, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6); bottomMargin = dp(10) })
+        val state = text(14f, Pal.dim)
+        val btns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+
+        fun refreshButtons() {
+            val has = Fx.hasPreset(this, s.key)
+            val savedNow = Fx.preset(this, s.key) ?: FxValues()
+            state.text = when {
+                has && v == savedNow -> rich { add("${Glyph.on} saved  ", Pal.yellow); add(v.summary(), Pal.faint) }
+                !has && v.isDefault -> rich { add("${Glyph.off} defaults", Pal.faint) }
+                else -> rich { add("${Glyph.off} not saved", Pal.claudeHi) }
+            }
+            btns.removeAllViews()
+            val canSave = v != savedNow || (!has && !v.isDefault)
+            btns.addView(textButton("Save", Pal.claude, canSave) {
+                Fx.save(this, s.key, v)
+                drafts.remove(s.key)
+                flash(if (v.isDefault) "Preset removed" else "Preset saved: ${s.label}", Pal.yellow)
+                refreshButtons()
+            }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(8) })
+            val canReset = has || !v.isDefault          // grayed out when already reset
+            btns.addView(textButton("Reset", Pal.red, canReset) {
+                Fx.forget(this, s.key)
+                drafts.remove(s.key)
+                v = FxValues()
+                if (curKey() == s.key) Fx.apply(v)
+                flash("Reset: ${s.label}", Pal.dim)
+                render()
+            }, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(8) })
+        }
+
+        for ((i, d) in fxDefs.withIndex()) {
+            val steps = ((d.hi - d.lo) / d.step).roundToInt()
+            val label = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            label.addView(text(15f, Pal.fg).apply { text = d.name }, LinearLayout.LayoutParams(0, -2, 1f))
+            val value = text(15f, d.color(), bold = true).apply { text = fxText(i, v.get(i)) }
+            label.addView(value)
+            col.addView(label, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+            val bar = SegBar(this, count = min(steps, 24), solid = d.color()).apply {
+                barHeight = dp(16).toFloat()
+                live = true
+                set((v.get(i) - d.lo) / (d.hi - d.lo))
+                onSeek = { f ->
+                    val raw = d.lo + f * (d.hi - d.lo)
+                    val nv = ((raw / d.step).roundToInt() * d.step).coerceIn(d.lo, d.hi)
+                    if (nv != v.get(i)) {
+                        v = v.with(i, (nv * 100).roundToInt() / 100f)
+                        drafts[s.key] = v
+                        value.text = fxText(i, v.get(i))
+                        if (curKey() == s.key) Fx.apply(v)
+                        refreshButtons()
+                    }
+                }
+            }
+            col.addView(bar, LinearLayout.LayoutParams(-1, dp(40)))
+            bar.setOnLongClickListener { true }
+        }
+        col.addView(state, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(16) })
+        col.addView(btns, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+        refreshButtons()
+        return col
+    }
+
+    // ---- background picture ---------------------------------------------------- //
+    /** null = the theme's built-in picture, "" = none, else our copy of the user's picture. */
+    private fun bgSetting(): String? =
+        if (prefs.contains("bg_${Pal.name}")) prefs.getString("bg_${Pal.name}", "") else null
+
+    private fun bgDim(): Float = prefs.getFloat("bgdim_${Pal.name}", Pal.THEME_BG_DIM[Pal.name] ?: Pal.BG_DIM)
+
+    private fun loadPicture(): Bitmap? = try {
+        val set = bgSetting()
+        val dm = resources.displayMetrics
+        val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        fun open() = if (set == null) Pal.THEME_BACKGROUNDS[Pal.name]?.let { assets.open("backgrounds/$it") }
+        else if (set.isEmpty()) null else File(set).takeIf { it.exists() }?.inputStream()
+        open()?.use { BitmapFactory.decodeStream(it, null, o) }
+        if (o.outWidth <= 0) null else {
+            var sample = 1
+            while (o.outWidth / (sample * 2) >= dm.widthPixels && o.outHeight / (sample * 2) >= dm.heightPixels) sample *= 2
+            open()?.use { BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample }) }
+        }
+    } catch (e: Exception) {
+        null
+    }
+
+    private fun setPicture(uri: Uri) {
+        val app = applicationContext
+        val theme = Pal.name
+        io.execute {
+            val path = try {
+                val dm = resources.displayMetrics
+                val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                app.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, o) }
+                var sample = 1
+                while (o.outWidth / (sample * 2) >= dm.widthPixels && o.outHeight / (sample * 2) >= dm.heightPixels) sample *= 2
+                val bmp = app.contentResolver.openInputStream(uri)?.use {
+                    BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
+                } ?: throw IllegalStateException("unreadable picture")
+                val f = File(app.filesDir, "bg_" + theme.replace(Regex("[^A-Za-z0-9]"), "_") + ".jpg")
+                FileOutputStream(f).use { bmp.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+                f.absolutePath
+            } catch (e: Exception) {
+                null
+            }
+            ui.post {
+                if (path == null) { flash("Could not use that picture", Pal.red); return@post }
+                prefs.edit().putString("bg_$theme", path).putString("reopen", "background").apply()
+                recreate()
+            }
+        }
+    }
+
+    private fun backgroundPanel(): View {
+        val col = panelColumn()
+        val set = bgSetting()
+        val builtIn = Pal.THEME_BACKGROUNDS[Pal.name]
+        val now = when { set == null && builtIn != null -> "the theme's built-in picture"; set == null || set == "" -> "no picture"; else -> "your picture" }
+        col.addView(text(20f, Pal.white, bold = true).apply { text = "Background" })
+        col.addView(text(13f, Pal.dim).apply { text = "For the ${Pal.name} theme: $now. Each theme keeps its own picture." },
+            LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+        fun change(v: String?) {
+            val e = prefs.edit()
+            if (v == null) e.remove("bg_${Pal.name}") else e.putString("bg_${Pal.name}", v)
+            e.putString("reopen", "background").apply()
+            recreate()
+        }
+        col.addView(textButton("Choose picture${Glyph.ell}", Pal.claude) {
+            pickPicture.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
+        if (builtIn != null && set != null) col.addView(textButton("Built-in picture", Pal.blue) { change(null) },
+            LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        if (bgImage.drawable != null) col.addView(textButton("No picture", Pal.red) { change("") },
+            LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        if (bgImage.drawable != null) {
+            val label = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            label.addView(text(15f, Pal.fg).apply { text = "picture opacity" }, LinearLayout.LayoutParams(0, -2, 1f))
+            val pct = text(15f, Pal.pink, bold = true).apply { text = "${((1 - bgDim()) * 100).roundToInt()}%" }
+            label.addView(pct)
+            col.addView(label, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(24) })
+            col.addView(text(12f, Pal.dim).apply { text = "over the theme's background colour" })
+            val bar = SegBar(this, count = 20, solid = Pal.pink).apply {
+                barHeight = dp(16).toFloat(); live = true
+                set(1 - bgDim())
+                onSeek = { f ->
+                    val o = (f * 20).roundToInt() / 20f
+                    bgImage.alpha = o
+                    pct.text = "${(o * 100).roundToInt()}%"
+                    prefs.edit().putFloat("bgdim_${Pal.name}", 1 - o).apply()
+                }
+            }
+            col.addView(bar, LinearLayout.LayoutParams(-1, dp(44)).apply { topMargin = dp(6) })
+        }
+        return col
+    }
+
+    private fun extrasPanel(): View {
+        val col = panelColumn()
+        col.addView(text(20f, Pal.white, bold = true).apply { text = "Extras" })
+        col.addView(text(17f, Pal.claudeHi, bold = true).apply { text = "Thank you, NewPipe team" },
+            LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(20) })
+        col.addView(text(14f, Pal.fg).apply {
+            text = "Muzakk's YouTube search, streaming and downloads are built on NewPipeExtractor, " +
+                "made by the NewPipe team and its contributors.\n\n" +
+                "Thank you for your valuable work: years of keeping free, open-source access to " +
+                "YouTube alive, and for sharing it so that apps like this one can exist."
+            setLineSpacing(0f, 1.15f)
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        col.addView(text(13f, Pal.cyan).apply { text = "newpipe.net  ${Glyph.dot}  github.com/TeamNewPipe" },
+            LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(14) })
+        col.addView(text(12f, Pal.dim).apply { text = "NewPipeExtractor is free software under the GNU GPL v3." },
+            LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+        return col
+    }
+
+    // ======================================================================= //
+    // Visualizer
+    // ======================================================================= //
+    private fun setFull(on: Boolean) {
+        fullScreen = on
+        for (v in chrome) v.visibility = if (on) View.GONE else View.VISIBLE
+        visName.parent?.let { (it as View).visibility = if (on) View.GONE else View.VISIBLE }
+        val wc = WindowInsetsControllerCompat(window, window.decorView)
+        if (on) {
+            wc.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            wc.hide(WindowInsetsCompat.Type.systemBars())
+            root.setPadding(0, 0, 0, 0)
+        } else {
+            wc.show(WindowInsetsCompat.Type.systemBars())
+            ViewCompat.requestApplyInsets(root)
+        }
+        mini.visibility = View.GONE
+        if (!on) refreshMini()
+        back.isEnabled = stack.size > 1 || on
     }
 
     // ======================================================================= //
@@ -815,6 +1410,13 @@ class MainActivity : ComponentActivity() {
         is UpNextS -> rich { add("Up Next", Pal.pink) }
         is SettingsS -> rich { add("Settings", Pal.dim) }
         is NowS -> rich { add("Now Playing", Pal.claude) }
+        is SearchS -> rich { add("play ", Pal.purple); add(s.query, Pal.fg) }
+        is YtHistoryS -> rich { add("YouTube History", Pal.red) }
+        is ThemesS -> rich { add("Settings", Pal.dim); add(" › ", Pal.faint); add("Theme", Pal.claude) }
+        is BackgroundS -> rich { add("Settings", Pal.dim); add(" › ", Pal.faint); add("Background", Pal.purple) }
+        is ExtrasS -> rich { add("Settings", Pal.dim); add(" › ", Pal.faint); add("Extras", Pal.pink) }
+        is AdjustS -> rich { add("Adjust preferences", Pal.blue) }
+        is VisS -> rich { add("Visualizer", Pal.blue) }
         is ActionsS -> s.label
         else -> ""
     }
@@ -827,10 +1429,18 @@ class MainActivity : ComponentActivity() {
             add("  ${Glyph.sep}  ", Pal.faint)
             add(plural(lib.all.size, "song"), Pal.dim)
             if (scanning) add("  scanning${Glyph.ell}", Pal.yellow)
+            dlLabel()?.let { add("  $it", Pal.green) }
         } else rich {
             add("‹ ", Pal.claude, bold = true, scale = 1.25f)
             raw(crumb(s))
+            if (s !is AdjustS) dlLabel()?.let { add("  $it", Pal.green) }
         }
+    }
+
+    private fun dlLabel(): String? {
+        if (downloading.isEmpty()) return null
+        val f = downloading.values.average()
+        return "${Glyph.on} dl ${(f * 100).roundToInt()}%"
     }
 
     private fun flash(msg: String, color: Int) {
@@ -856,14 +1466,15 @@ class MainActivity : ComponentActivity() {
         }
         if (t == null || c == null) {
             setIf(nowTitle, "Nothing playing"); nowTitle.setTextColor(Pal.dim)
-            setIf(nowArtist, "Pick a song from the menu."); nowArtist.setTextColor(Pal.faint)
+            setIf(nowArtist, "Pick a song from the menu or search above."); nowArtist.setTextColor(Pal.faint)
             setIf(nowAlbum, "")
             setIf(nowCount, "")
             setIf(nowLen, "0:00")
         } else {
+            val yt = curKey()?.startsWith("yt:") == true
             setIf(nowTitle, t.title); nowTitle.setTextColor(Pal.white)
-            setIf(nowArtist, t.shownArtist); nowArtist.setTextColor(Pal.cyan)
-            setIf(nowAlbum, t.album)
+            setIf(nowArtist, t.shownArtist); nowArtist.setTextColor(if (yt) Pal.pink else Pal.cyan)
+            setIf(nowAlbum, if (yt) "${Glyph.yt} YouTube" else t.album); nowAlbum.setTextColor(if (yt) Pal.red else Pal.purple)
             setIf(nowCount, rich {
                 add("${c.currentMediaItemIndex + 1} of ${c.mediaItemCount}", Pal.faint)
                 if (queued > 0) add("   ${Glyph.sep}  $queued queued", Pal.pink)
@@ -880,6 +1491,12 @@ class MainActivity : ComponentActivity() {
             add("repeat ", if (r != "off") Pal.dim else Pal.faint)
             add(r, if (r != "off") Pal.blue else Pal.faint, bold = r != "off")
         })
+        setIf(nowFx, rich {
+            val k = curKey()
+            val v = Fx.current
+            if (k != null && Fx.hasPreset(this@MainActivity, k)) add("${Glyph.on} ", Pal.yellow)
+            add(if (v.isDefault) "adjust preferences" else v.summary(), if (v.isDefault) Pal.blue else Pal.dim)
+        })
         val next = c?.nextMediaItemIndex ?: C.INDEX_UNSET
         val nt = if (next != C.INDEX_UNSET && st != 0) trackAt(next) else null
         setIf(nowUpNext, if (nt == null) "" else rich {
@@ -894,7 +1511,8 @@ class MainActivity : ComponentActivity() {
     private fun refreshMini() {
         if (!::mini.isInitialized) return
         val t = curTrack()
-        val show = t != null && stack.last() !is NowS
+        val s = stack.last()
+        val show = t != null && s !is NowS && s !is VisS && !fullScreen
         mini.visibility = if (show) View.VISIBLE else View.GONE
         if (!show || t == null) return
         setIf(miniText, rich {
@@ -996,16 +1614,22 @@ class MainActivity : ComponentActivity() {
         m.heightPixels
     }
 
-    private fun build() {
+    private fun build(picture: Bitmap?) {
         val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
         val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
-        root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Pal.bg)
+        // the theme colour, the picture over it (opacity), the player on top
+        frameRoot = FrameLayout(this).apply { setBackgroundColor(Pal.bg) }
+        bgImage = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            if (picture != null) setImageBitmap(picture)
+            alpha = 1 - bgDim()
         }
+        frameRoot.addView(bgImage, FrameLayout.LayoutParams(MATCH, MATCH))
+        root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        frameRoot.addView(root, FrameLayout.LayoutParams(MATCH, MATCH))
 
         // header: ✻ + title / breadcrumb; tapping it goes back
-        val head = LinearLayout(this).apply {
+        head = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = dp(54)
@@ -1018,15 +1642,54 @@ class MainActivity : ComponentActivity() {
         headText = text(16f, Pal.fg).oneLine()
         head.addView(headText, LinearLayout.LayoutParams(0, WRAP, 1f).apply { leftMargin = dp(10) })
         root.addView(head, LinearLayout.LayoutParams(MATCH, WRAP))
-        root.addView(rule())
+        val r1 = rule(); root.addView(r1)
 
-        // content: menu list or now-playing
+        // 1.5: the command bar (always /play: library first, else YouTube) + voice search
+        cmdBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(6), dp(6), dp(6))
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = round(Pal.panel, Pal.claude)
+            setPadding(dp(10), 0, dp(4), 0)
+        }
+        box.addView(text(16f, Pal.claude, bold = true).apply { text = "❯" })
+        cmdEdit = EditText(this).apply {
+            textSize = 15f
+            typeface = MONO
+            setTextColor(Pal.fg)
+            setHintTextColor(Pal.faint)
+            hint = "play a song, artist or album${Glyph.ell}"
+            background = null
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_AUTO_CORRECT
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            setPadding(dp(10), dp(10), dp(6), dp(10))
+            setOnEditorActionListener { _, id, ev ->
+                if (id == EditorInfo.IME_ACTION_SEARCH || id == EditorInfo.IME_ACTION_DONE ||
+                    (ev != null && ev.keyCode == KeyEvent.KEYCODE_ENTER && ev.action == KeyEvent.ACTION_DOWN)
+                ) {
+                    runQuery(text.toString()); true
+                } else false
+            }
+        }
+        box.addView(cmdEdit, LinearLayout.LayoutParams(0, WRAP, 1f))
+        cmdBar.addView(box, LinearLayout.LayoutParams(0, WRAP, 1f))
+        mic = MicButton(this).apply { setOnClickListener { startVoice() } }
+        cmdBar.addView(mic, LinearLayout.LayoutParams(dp(48), dp(48)).apply { leftMargin = dp(4) })
+        root.addView(cmdBar, LinearLayout.LayoutParams(MATCH, WRAP))
+        val r2 = rule(); root.addView(r2)
+
+        // content: menu list, now playing, a panel, or the visualizer
         val content = FrameLayout(this)
         list = ListView(this).apply {
             divider = null
             selector = ColorDrawable(Color.TRANSPARENT)
             isVerticalScrollBarEnabled = false
-            cacheColorHint = Pal.bg
+            cacheColorHint = Color.TRANSPARENT
             setOnItemClickListener { _, _, p, _ -> rows.getOrNull(p)?.onTap?.invoke() }
             setOnItemLongClickListener { _, _, p, _ ->
                 val f = rows.getOrNull(p)?.onLong
@@ -1036,10 +1699,40 @@ class MainActivity : ComponentActivity() {
         content.addView(list, FrameLayout.LayoutParams(MATCH, MATCH))
         nowBox = buildNow()
         content.addView(nowBox, FrameLayout.LayoutParams(MATCH, MATCH))
+        panel = ScrollView(this).apply { visibility = View.GONE; isFillViewport = true }
+        content.addView(panel, FrameLayout.LayoutParams(MATCH, MATCH))
+        visBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        visView = VisualizerView(this).apply {
+            select(prefs.getInt("visualizer", 0))
+            song = { curTrack()?.let { "${it.title}  ${Glyph.dot}  ${it.shownArtist}" } ?: "Nothing playing" }
+            onTap = { setFull(!fullScreen) }
+            onChange = { i -> prefs.edit().putInt("visualizer", i).apply(); if (::visName.isInitialized) visName.text = name }
+        }
+        visBox.addView(visView, LinearLayout.LayoutParams(MATCH, 0, 1f))
+        val vbar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Pal.bg)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+        }
+        fun arrow(t: String, d: Int) = text(22f, Pal.claude, bold = true).apply {
+            text = t; gravity = Gravity.CENTER; setPadding(dp(14), dp(8), dp(14), dp(8))
+            background = pressable(); setOnClickListener { visView.select(visView.index + d) }
+        }
+        vbar.addView(arrow("‹", -1))
+        visName = text(15f, Pal.white, bold = true).apply { gravity = Gravity.CENTER }.oneLine()
+        vbar.addView(visName, LinearLayout.LayoutParams(0, WRAP, 1f))
+        vbar.addView(arrow("›", 1))
+        vbar.addView(text(14f, Pal.green, bold = true).apply {
+            text = "full screen"; setPadding(dp(12), dp(10), dp(8), dp(10))
+            background = pressable(); setOnClickListener { setFull(true) }
+        })
+        visBox.addView(vbar, LinearLayout.LayoutParams(MATCH, WRAP))
+        content.addView(visBox, FrameLayout.LayoutParams(MATCH, MATCH))
         root.addView(content, LinearLayout.LayoutParams(MATCH, 0, 1f))
 
         // mini player (shown on menu screens while something is loaded)
-        mini = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        mini = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Pal.bg) }
         mini.addView(rule())
         val mrow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1066,15 +1759,20 @@ class MainActivity : ComponentActivity() {
         root.addView(mini, LinearLayout.LayoutParams(MATCH, WRAP))
 
         // the bottom eighth of the screen stays empty for the system's 3-button bar
-        root.addView(rule())
+        val r3 = rule(); root.addView(r3)
         spacer = View(this)
         root.addView(spacer, LinearLayout.LayoutParams(MATCH, screenHeight() / 8))
+        chrome.addAll(listOf(head, r1, cmdBar, r2, r3, spacer))
 
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, ins ->
-            val bars = ins.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
-            v.setPadding(bars.left, bars.top, bars.right, 0)
-            spacer.layoutParams.height = max(screenHeight() / 8, bars.bottom)
-            spacer.requestLayout()
+            if (fullScreen) {
+                v.setPadding(0, 0, 0, 0)
+            } else {
+                val bars = ins.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+                v.setPadding(bars.left, bars.top, bars.right, 0)
+                spacer.layoutParams.height = max(screenHeight() / 8, bars.bottom)
+                spacer.requestLayout()
+            }
             WindowInsetsCompat.CONSUMED
         }
     }
@@ -1098,10 +1796,10 @@ class MainActivity : ComponentActivity() {
         verbRow.addView(nowStar, LinearLayout.LayoutParams(dp(30), dp(30)))
         nowVerb = text(17f, Pal.claude).oneLine()
         verbRow.addView(nowVerb, LinearLayout.LayoutParams(WRAP, WRAP).apply { leftMargin = dp(12) })
-        v.addView(verbRow, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(18) })
+        v.addView(verbRow, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(14) })
 
         nowTitle = text(24f, Pal.white, bold = true).apply { maxLines = 3; ellipsize = TextUtils.TruncateAt.END }
-        v.addView(nowTitle, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(22) })
+        v.addView(nowTitle, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(18) })
         nowArtist = text(18f, Pal.cyan).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END }
         v.addView(nowArtist, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(10) })
         nowAlbum = text(16f, Pal.purple).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END }
@@ -1132,24 +1830,43 @@ class MainActivity : ComponentActivity() {
         val prev = CtlButton(this, CtlButton.PREV).apply { setOnClickListener { ctl?.seekToPrevious() } }
         btnPlay = CtlButton(this, CtlButton.PLAY).apply { setOnClickListener { togglePlay() } }
         val next = CtlButton(this, CtlButton.NEXT).apply { setOnClickListener { ctl?.seekToNext() } }
-        for (b in listOf(prev, btnPlay, next)) ctls.addView(b, LinearLayout.LayoutParams(0, dp(96), 1f))
-        v.addView(ctls, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(6) })
+        for (b in listOf(prev, btnPlay, next)) ctls.addView(b, LinearLayout.LayoutParams(0, dp(88), 1f))
+        v.addView(ctls, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(4) })
 
         val status = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         nowShuffle = text(15f, Pal.faint).apply {
-            setPadding(dp(4), dp(12), dp(4), dp(12))
+            setPadding(dp(4), dp(10), dp(4), dp(10))
             background = pressable()
             setOnClickListener { setShuffle(!shuffle) }
         }
         status.addView(nowShuffle, LinearLayout.LayoutParams(WRAP, WRAP))
         status.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
         nowRepeat = text(15f, Pal.faint).apply {
-            setPadding(dp(4), dp(12), dp(4), dp(12))
+            setPadding(dp(4), dp(10), dp(4), dp(10))
             background = pressable()
             setOnClickListener { cycleRepeat() }
         }
         status.addView(nowRepeat, LinearLayout.LayoutParams(WRAP, WRAP))
         v.addView(status, LinearLayout.LayoutParams(MATCH, WRAP))
+
+        // 1.5: the song's preferences (tap to adjust) and the visualizer
+        val fxRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        nowFx = text(13f, Pal.blue).oneLine().apply {
+            setPadding(dp(4), dp(10), dp(4), dp(10))
+            background = pressable()
+            setOnClickListener {
+                val k = curKey() ?: return@setOnClickListener
+                push(AdjustS(k, curTrack()?.title ?: ""))
+            }
+        }
+        fxRow.addView(nowFx, LinearLayout.LayoutParams(0, WRAP, 1f))
+        fxRow.addView(text(13f, Pal.green, bold = true).apply {
+            text = "visualizer"
+            setPadding(dp(10), dp(10), dp(4), dp(10))
+            background = pressable()
+            setOnClickListener { push(VisS()) }
+        })
+        v.addView(fxRow, LinearLayout.LayoutParams(MATCH, WRAP))
 
         val vol = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1171,7 +1888,7 @@ class MainActivity : ComponentActivity() {
         v.addView(vol, LinearLayout.LayoutParams(MATCH, WRAP))
 
         nowUpNext = text(13f, Pal.dim).oneLine()
-        v.addView(nowUpNext, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(8) })
+        v.addView(nowUpNext, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(6) })
         return v
     }
 
@@ -1244,8 +1961,10 @@ class MainActivity : ComponentActivity() {
             val v = convertView ?: makeRow()
             val h = v.tag as Holder
             val r = items[position]
-            val playing = r.trackId >= 0 && r.trackId == curId()
-            h.mark.text = if (playing) Glyph.note else ""
+            val playing = r.key != null && r.key == curKey()
+            val preset = r.key != null && Fx.hasPreset(this@MainActivity, r.key)
+            h.mark.text = if (playing) Glyph.note else if (preset) Glyph.on else ""
+            h.mark.setTextColor(if (playing) Pal.claude else Pal.yellow)
             h.num.visibility = if (r.num != null) View.VISIBLE else View.GONE
             h.num.text = r.num ?: ""
             h.title.text = r.title
@@ -1261,4 +1980,7 @@ class MainActivity : ComponentActivity() {
             return v
         }
     }
+
+    @Suppress("unused")
+    private fun ctx(): Context = this
 }

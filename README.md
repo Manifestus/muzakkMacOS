@@ -51,10 +51,10 @@ A multi-track timeline editor (in the spirit of Premiere / Audacity). Open it by
 Click **● Themes** at the top right of the player (click anywhere outside the menu, or its ×, to close it):
 - **Transparency**: 10 - 100 % opacity for the Muzakk window and the mini player (default 100 %; it stops at 10 % so the window never disappears completely).
 - **Theme**: Claude, Forest, Halo Reach (the first-launch theme, picture at 50 %), PlayStation, Demon's Souls, Bloodborne, Bodycam, Matrix, Windows Classic. Each shows a row of colour swatches; switching is instant and recolours every open window, the editor included.
-- **Custom…** opens the theme editor inside the player window: pick one of the 15 base colours on the left, then set it with the saturation/brightness square, the hue bar, or the Hex/RGB boxes. The app follows as you go; "Start from" loads any built-in theme as a starting point. **← Go Back to Muzakk Player** returns to the player.
+- **✻ Theme Editor** (the big button at the bottom of the Themes menu) opens the theme editor inside the player window: pick one of the 15 base colours on the left, then set it with the saturation/brightness square, the hue bar, or the Hex/RGB boxes. Changes show in the editor's preview only; **Apply theme** puts them on the player (leaving with unapplied changes asks Apply or Discard). "Start from" loads any built-in theme as a starting point. **← Go Back to Muzakk Player** returns to the player.
 - **Font sizes** (theme editor, under the font list): one size for each part of the player (title bar, side panel, song list, now playing, status line, messages, command box, hints and footer). **-** / **+** (or the mouse wheel over the number) change it live; *Default sizes* puts them back.
 - **Preview** (theme editor, on the right): a small copy of the player with made-up songs, built from the same widgets, so colours, the background picture and font sizes can be judged without leaving the editor.
-- **Font**: the app's font, for every theme. **Change…** in the Themes menu (or the Font list in the theme editor) lists the installed monospace fonts; clicking one switches the whole app at once, and *Default* goes back. Check the sample's symbols look right.
+- **Font**: the app's font, for every theme, chosen in the theme editor's Font list (installed monospace fonts); *Default* goes back. Check the sample's symbols look right.
 
 - **Background picture**: sits behind the whole player window. Halo Reach and PlayStation come with a picture. *Choose picture…* sets your own for the theme you are on (any theme), *None* removes it, *Built-in* brings the original back. The *picture opacity* slider sets how much of the picture shows over the theme's background colour (100 % is the picture as it is, 0 % is only the colour).
 
@@ -62,8 +62,27 @@ Theme, custom colours, font, font sizes, backgrounds and transparency are rememb
 
 Everything opens inside the one Muzakk window and follows the theme: the Themes menu, questions and warnings, the export settings and the file and folder pickers are small panels on top of the player, not separate windows. (Right-click menus and the mini player are still their own small windows.)
 
+## Song effects and presets
+The status line has a bar for **speed** (vinyl style, pitch follows), **reverb**, **pitch**, **bass** and **treble** (click a block, scroll, double-click to reset). **⚙ Settings** (top bar, or `/settings`) chooses which of them are shown; a hidden one is off.
+
+Effects belong to the song: every song starts at the defaults. At the right of the seek bar:
+- **save** keeps the current values for this song (a yellow ● appears before its title in the list);
+- **reset** puts every value back to standard and removes the ● (greyed out when the song is already reset);
+- **render** writes a new file, "<title> (rendered)", with the saved values baked in (same format as the original; progress in the top bar). It is added to the library.
+
+Presets saved by older versions keep working; values they did not have (bass, treble) read as the defaults.
+
+## Visualizers
+**► Start Visualizer** (top bar, or `/visualizer`) shows the music as one of 10 visualizers in the spirit of the old Windows Media Player: Spectrum Bars, Oscilloscope, Ambience Swirl, Warp Tunnel, Starfield, Radial Spectrum, Fire Waves, Particle Fountain, Stereo Lissajous and Glitch Art (slow green rain of Japanese characters that fade as they fall). ◄ / ► or the arrow keys change it; **Full screen**, F, F11 or a double-click toggle full screen; Esc leaves full screen, then the visualizer.
+
+## Updates
+**⚙ Settings > Check for updates** (or `/update`) looks for a newer version at github.com/UncleZaly/muzakk and downloads it (progress in the top bar). Updating never touches your themes, playlists, song presets, settings or history.
+
+## Right-click on a song
+Play, add to the queue or a playlist, open in the Muzakk Editor, edit metadata, **Open file location** (shows the file selected in Explorer, Dolphin or your file manager; YouTube songs once downloaded), download / move to Muzakk Files, remove.
+
 ## Mini player
-**▬ Mini** at the top right (or `/mini`) swaps the window for a small one with the song name, previous / play-pause / next and the command box. **On top** keeps it above other programs. **Full player** goes back; closing it with the window's X goes back and pauses the music.
+**▬ Mini** at the top right (or `/mini`) swaps the window for a small one with the song name, previous / play-pause / next, a volume control (− / blocks / +, or scroll), the song's effects and the command box. **On top** keeps it above other programs. **Full player** goes back; closing it with the window's X goes back and pauses the music.
 
 ## Footer and audio output
 The bottom line shows the playing song's format and bitrate and how much memory Muzakk itself is using. When the audio output changes (headphones unplugged, another device picked) playback pauses; press space to carry on.
@@ -82,7 +101,9 @@ Press `/` (or `:`) to open the command bar. Matching commands are suggested as y
 | `/speed 0.3-2` | playback speed; pitch follows speed, like a record |
 | `/reverb 0-200` | reverb amount in %, `0`/`off` turns it off |
 | `/pitch -12..12` | pitch in semitones, speed stays the same |
-| `/echo 0-100` | echo amount in %, `0`/`off` turns it off |
+| `/bass -12..12` `/treble -12..12` | bass / treble in dB |
+| `/save` `/reset` `/render` | save the song's preset, reset it, render it to a new file |
+| `/settings` `/update` `/visualizer` | settings, check for updates, visualizers |
 | `/shuffle [on\|off]` `/repeat [off\|all\|one]` (`/loop`) | |
 | `/queue [song/album/link]` (`/q`) | show the up-next queue, or add to it (library, else YouTube) |
 | `/clearqueue` | |
