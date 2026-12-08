@@ -28,6 +28,7 @@ import importlib.machinery
 import json
 import math
 import os
+import platform
 import queue
 import random
 import re
@@ -72,6 +73,9 @@ def _data_dir():
     if sys.platform == "win32":
         base = Path(os.environ.get("APPDATA", Path.home()))
         new, old = base / APP_NAME, base / "Muzak"
+    elif sys.platform == "darwin":
+        new = Path.home() / "Library" / "Application Support" / APP_NAME
+        old = Path.home() / "Muzak"
     else:
         base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
         new, old = base / "muzakk-player", Path.home() / "Muzak"
@@ -107,6 +111,9 @@ def pick_fonts(root):
     have = set(tkfont.families(root))
     if sys.platform == "win32":
         mono_pref, sym_pref = ["Consolas", "Cascadia Mono", "Courier New"], ["Segoe UI Symbol"]
+    elif sys.platform == "darwin":
+        mono_pref = ["Menlo", "SF Mono", "Monaco", "DejaVu Sans Mono", "Courier New"]
+        sym_pref = ["Apple Symbols", "Menlo", "DejaVu Sans"]
     else:
         mono_pref = ["DejaVu Sans Mono", "JetBrains Mono", "Noto Sans Mono", "Liberation Mono",
                      "Hack", "Ubuntu Mono", "Source Code Pro"]
@@ -689,7 +696,12 @@ def find_tool(name):
     """Bundled helper (bin/ next to the app) first, then PATH."""
     exe = name + (".exe" if sys.platform == "win32" else "")
     bundled = RES_DIR / "bin" / exe
-    return str(bundled) if bundled.exists() else shutil.which(name)
+    if bundled.exists():
+        return str(bundled)
+    found = shutil.which(name)
+    if not found and sys.platform == "darwin":     # apps started from Finder get a bare PATH
+        found = shutil.which(name, path="/opt/homebrew/bin:/usr/local/bin:/opt/local/bin")
+    return found
 
 
 def _ver(v):
@@ -927,8 +939,13 @@ def latest_release():
     rels = [r for r in rels if isinstance(r, dict) and not r.get("draft")]
     if rels:
         rel = max(rels, key=lambda r: version_tuple(r.get("tag_name", "")))
-        want = ((lambda n: n.endswith(".exe")) if sys.platform == "win32" else
-                (lambda n: n.endswith(".pkg.tar.zst") and ("x86_64" in n or "-any" in n)))
+        if sys.platform == "win32":
+            want = lambda n: n.endswith(".exe")
+        elif sys.platform == "darwin":
+            arch = "arm64" if platform.machine() == "arm64" else "x86_64"
+            want = lambda n: n.endswith(".dmg") and (arch in n or "universal" in n)
+        else:
+            want = lambda n: n.endswith(".pkg.tar.zst") and ("x86_64" in n or "-any" in n)
         asset = next(({"name": a["name"], "url": a["browser_download_url"],
                        "size": a.get("size") or 0}
                       for a in rel.get("assets") or [] if want(a.get("name", "").lower())), None)
@@ -10431,7 +10448,7 @@ class Muzak(tk.Tk):
         asset = rel.get("asset")
         if not asset:
             where = rel.get("page") or UPDATE_REPO_URL
-            plat = "Windows" if sys.platform == "win32" else "Linux"
+            plat = {"win32": "Windows", "darwin": "macOS"}.get(sys.platform, "Linux")
             report("new", f"New version found: {new} (you have {cur})\n"
                           f"There is no {plat} download in it yet: {where}")
             self.ok(("Muzakk ", "dim"), (new, "yellow bold"), (" is out", "dim"))
@@ -10495,6 +10512,10 @@ class Muzak(tk.Tk):
             self.bg(lambda: subprocess.run(["pkexec", "pacman", "-U", "--noconfirm",
                                             str(target)]).returncode, done)
             return
+        if sys.platform == "darwin" and str(target).endswith(".dmg"):
+            subprocess.Popen(["open", str(target)])
+            self.ok(("Opened ", "green"), (target.name, "yellow"))
+            return self.sub("Drag Muzakk Player into Applications to finish the update.", "faint")
         self.ok(("Downloaded ", "green"), (str(target), "fg"))
         self.sub("Install that file to finish the update.", "faint")
 
