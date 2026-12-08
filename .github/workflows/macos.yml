@@ -3,6 +3,7 @@ name: macOS build
 on:
   push:
     branches: [main, "claude/**"]
+    tags: ["v*"]
     paths: [muzak.py, requirements.txt, assets/**, packaging/build_macos.sh, .github/workflows/macos.yml]
   workflow_dispatch:
 
@@ -29,3 +30,26 @@ jobs:
           name: Muzakk-Player-macOS-${{ matrix.arch }}
           path: build/macos/*.dmg
           if-no-files-found: error
+
+  # pushing a tag such as v3.7.0 publishes both DMGs as a GitHub Release
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dmg
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dmg/*.dmg --repo "$GITHUB_REPOSITORY" \
+            --title "Muzakk Player ${GITHUB_REF_NAME#v} for macOS" \
+            --notes "Download the DMG for your Mac: **arm64** for Apple Silicon (M1 and later), **x86_64** for Intel.
+          Open it and drag Muzakk Player into Applications.
+
+          The app is not signed with an Apple Developer ID, so the first time, right-click it and choose **Open** (or run \`xattr -cr \"/Applications/Muzakk Player.app\"\`)."
