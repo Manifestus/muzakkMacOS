@@ -73,16 +73,20 @@ Effects belong to the song: every song starts at the defaults. At the right of t
 Presets saved by older versions keep working; values they did not have (bass, treble) read as the defaults.
 
 ## Visualizers
-**► Start Visualizer** (top bar, or `/visualizer`) shows the music as one of 10 visualizers in the spirit of the old Windows Media Player: Spectrum Bars, Oscilloscope, Ambience Swirl, Warp Tunnel, Starfield, Radial Spectrum, Fire Waves, Particle Fountain, Stereo Lissajous and Glitch Art (slow green rain of Japanese characters that fade as they fall). ◄ / ► or the arrow keys change it; **Full screen**, F, F11 or a double-click toggle full screen; Esc leaves full screen, then the visualizer.
+**► Start Visualizer** (top bar, or `/visualizer`) shows the music as one of 11 visualizers in the spirit of the old Windows Media Player: Spectrum Bars, Oscilloscope, Ambience Swirl, Warp Tunnel, Starfield, Radial Spectrum, Fire Waves, Particle Fountain, Stereo Lissajous, Glitch Art (slow green rain of Japanese characters that fade as they fall) and Hacker Terminal (3.5: a fake hacking screen that types made-up code by itself; old lines are deleted as they scroll away). ◄ / ► or the arrow keys change it, and **▲** next to the name opens a list of all of them; **Full screen**, F, F11 or a double-click toggle full screen; Esc leaves full screen, then the visualizer.
+
+**Modifiers (3.5):** **Edit** in the visualizer's bottom bar (or the E key) opens a panel with its **speed** (how fast it moves), **density** (how much of it there is) and **variance** (extra shapes in contrasting colours; in Hacker Terminal, code-website colours instead of green). Drag or scroll a slider, double-click it to reset it; **reset** puts all three back. Changes are live; **○ save** keeps them for that visualizer (it then shows **● saved**, and "saved" in the ▲ list). Press **Edit** again (or Esc) to close the panel.
+
+**Changelog (3.5):** ⚙ Settings › **Changelog** shows what changed in each version (`assets/CHANGELOG.md`).
 
 ## Updates
-**⚙ Settings > Check for updates** (or `/update`) looks for a newer version at github.com/UncleZaly/muzakk and downloads it (progress in the top bar). Updating never touches your themes, playlists, song presets, settings or history.
+**⚙ Settings > Check for updates** (or `/update`) looks for a newer version at github.com/UncleZaly/muzakk. In the settings the answer appears right under the button ("Up to date", or "New version found" with an **Update now** button) and the settings stay open; `/update` answers in the console and asks before downloading. The download shows its progress in the top bar. Updating never touches your themes, playlists, song presets, settings or history.
 
 ## Right-click on a song
 Play, add to the queue or a playlist, open in the Muzakk Editor, edit metadata, **Open file location** (shows the file selected in Explorer, Dolphin or your file manager; YouTube songs once downloaded), download / move to Muzakk Files, remove.
 
 ## Mini player
-**▬ Mini** at the top right (or `/mini`) swaps the window for a small one with the song name, previous / play-pause / next, a volume control (− / blocks / +, or scroll), the song's effects and the command box. **On top** keeps it above other programs. **Full player** goes back; closing it with the window's X goes back and pauses the music.
+**▬ Mini** at the top right (or `/mini`) swaps the window for a small, borderless one with the song name (a long name scrolls from right to left), previous / play-pause / next, the volume and the song's effects as numbers (`vol spd rvb …`, scroll one to change it) and the command box. Drag it by any empty spot to move it. **On top** keeps it above other programs. **Full player** goes back; **×** goes back and pauses the music.
 
 ## Footer and audio output
 The bottom line shows the playing song's format and bitrate and how much memory Muzakk itself is using. When the audio output changes (headphones unplugged, another device picked) playback pauses; press space to carry on.

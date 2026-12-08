@@ -60,7 +60,7 @@ except ImportError:
     Image = ImageTk = None
 
 APP_NAME = "Muzakk Player"
-__version__ = "3.4.0"
+__version__ = "3.5.0"
 EXTENSIONS = {".mp3", ".flac", ".wav"}
 ALL_ARTISTS = "\u0000all"
 YT_HISTORY = "\u0000yt"         # side-tree ids; playlists are "p\x01<name>"
@@ -977,7 +977,7 @@ def download_file(url, target, progress=None):
 # when there is no album (the usual case for YouTube downloads).
 # --------------------------------------------------------------------------- #
 DOWNLOADS = (RES_DIR / "DOWNLOADS_ENABLED").exists() or os.environ.get("MUZAKK_DOWNLOADS") == "1"
-BUILD_TAG = "3.4" if DOWNLOADS else ""
+BUILD_TAG = "3.5" if DOWNLOADS else ""
 MUZAKK_DIRNAME = "Muzakk Files"
 _BAD_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
@@ -2841,6 +2841,67 @@ class RichLine(Backed, tk.Canvas):
             if ln == line and x0 <= x < x1:
                 return tags
         return ()
+
+
+class MarqueeLine(RichLine):
+    """3.5 (the mini player's song line): a one-line RichLine whose text, when it is
+    too long for the line, scrolls from right to left in a loop, pausing a moment
+    at the start. set(parts, key): a new key (another song) starts it over."""
+    GAP, STEP, TICK, HOLD = "     ·     ", 1, 30, 1800
+
+    def __init__(self, master, **kw):
+        self._shift, self._loop, self._job, self._key = 0, 0, None, None
+        super().__init__(master, **kw)
+
+    def set(self, parts, key=None):
+        if key != self._key:
+            self._key, self._shift = key, 0
+            self._schedule(self.HOLD)
+        super().set(parts)
+
+    @paletted
+    def _render(self):
+        parts = self._last
+        super()._render()
+        g = self._geo
+        end = max((s[2] for s in self._spans), default=g["padx"])
+        if end - g["padx"] <= g["width"] * self._cell:
+            self._loop, self._shift = 0, 0          # it fits: no scrolling
+            return
+        self._loop = end - g["padx"] + self.font.measure(self.GAP)
+        try:                                        # the text twice, so it loops seamlessly
+            self._last = list(parts) + [(self.GAP, "faint")] + list(parts)
+            super()._render()
+        finally:
+            self._last = parts
+        self._shift %= self._loop
+        if self._shift:
+            self.move("t", -self._shift, 0)
+        if self._job is None:
+            self._schedule(self.HOLD)
+
+    def _schedule(self, ms):
+        if self._job is not None:
+            try:
+                self.after_cancel(self._job)
+            except tk.TclError:
+                pass
+        try:
+            self._job = self.after(ms, self._tick)
+        except tk.TclError:
+            self._job = None
+
+    def _tick(self):
+        self._job = None
+        if not self._loop:
+            return                                  # fits now; set()/_render restart it
+        self._shift += self.STEP
+        if self._shift >= self._loop:
+            self.move("t", self._loop - self.STEP, 0)
+            self._shift = 0
+            return self._schedule(self.HOLD)        # back at the start: rest a moment
+        self.move("t", -self.STEP, 0)
+        self._schedule(self.TICK)
 
 
 def wrap_parts(parts, cols):
@@ -5933,15 +5994,92 @@ class VisData:
             self.pulse *= 0.86
 
 
+# 3.5: three modifiers per visualizer, shown on the stage when the mouse moves:
+# speed (how fast it animates), density (how much of it there is) and variance
+# (extra shapes in contrasting colours). (key, label, min, max, default, log scale,
+# accent colour). Changes are live; "save" keeps them for that visualizer.
+VIS_MODS = [("speed", "speed", 0.25, 4.0, 1.0, True, "#4fd6e8"),
+            ("density", "density", 0.25, 4.0, 1.0, True, "#ffb13d"),
+            ("variance", "variance", 0.0, 1.0, 0.0, False, "#d36bff")]
+VIS_MOD_KEYS = [m[0] for m in VIS_MODS]
+VIS_MOD = {m[0]: m for m in VIS_MODS}
+VIS_MOD_DEFAULTS = {m[0]: m[4] for m in VIS_MODS}
+
+
+def vis_mod_clamp(key, v):
+    _, _, lo, hi, dflt, log, _ = VIS_MOD[key]
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return dflt
+    if v != v:                                  # NaN
+        return dflt
+    v = max(lo, min(hi, v))
+    if log and abs(math.log(v)) < 0.04:         # a hair from 1x snaps to 1x
+        v = 1.0
+    return round(v, 3)
+
+
+def vis_mod_frac(key, v):
+    """Where a value sits on its slider, 0..1 (speed and density on a log scale,
+    so 1x is in the middle)."""
+    _, _, lo, hi, _, log, _ = VIS_MOD[key]
+    if log:
+        return math.log(v / lo) / math.log(hi / lo)
+    return (v - lo) / (hi - lo)
+
+
+def vis_mod_at(key, f):
+    _, _, lo, hi, _, log, _ = VIS_MOD[key]
+    f = max(0.0, min(1.0, f))
+    return vis_mod_clamp(key, lo * (hi / lo) ** f if log else lo + (hi - lo) * f)
+
+
+def vis_mod_text(key, v):
+    return f"{round(v * 100)}%" if key == "variance" else f"{v:.2f}x"
+
+
 class Vis:
     """One visualizer: build() makes its Canvas items for the stage size,
-    draw(d) moves and colours them every frame."""
+    draw(d) moves and colours them every frame. 3.5: self.t is the visualizer's
+    own clock (it runs at the speed modifier; use it, not d.t), self.sp scales
+    per-frame steps, self.dens and self.var are read in build() (a change rebuilds
+    the visualizer unless live() says it follows that change itself)."""
     name = ""
 
-    def __init__(self, cv, w, h):
+    def __init__(self, cv, w, h, mods=None):
         self.cv, self.w, self.h = cv, w, h
+        self.mods = dict(VIS_MOD_DEFAULTS, **(mods or {}))
         self.rng = random.Random(7)
+        self.t = 0.0
         self.build()
+
+    @property
+    def sp(self):
+        return self.mods["speed"]
+
+    @property
+    def dens(self):
+        return self.mods["density"]
+
+    @property
+    def var(self):
+        return self.mods["variance"]
+
+    def n(self, base, lo, hi):
+        """A count of things, scaled by the density modifier."""
+        return int(max(lo, min(hi, round(base * self.dens))))
+
+    def picks(self, n, frac):
+        """About frac of range(n), spread evenly (the variance shapes)."""
+        k = int(round(n * frac))
+        if k <= 0:
+            return []
+        return sorted({int(round(x)) for x in np.linspace(0, n - 1, k)})
+
+    def live(self, key):
+        """True when the visualizer follows a changed modifier without a rebuild."""
+        return False
 
     def build(self):
         pass
@@ -5952,21 +6090,30 @@ class Vis:
 
 class VisBars(Vis):
     name = "Spectrum Bars"
-    N = 48
 
     def build(self):
-        self.bars = [self.cv.create_rectangle(0, 0, 0, 0, width=0) for _ in range(self.N)]
-        self.caps = [self.cv.create_rectangle(0, 0, 0, 0, width=0, fill="#ffffff")
-                     for _ in range(self.N)]
-        self.refl = [self.cv.create_rectangle(0, 0, 0, 0, width=0) for _ in range(self.N)]
-        self.peak = np.zeros(self.N)
+        self.N = N = self.n(48, 12, 128)
+        cv = self.cv
+        self.bars = [cv.create_rectangle(0, 0, 0, 0, width=0) for _ in range(N)]
+        self.caps = [cv.create_rectangle(0, 0, 0, 0, width=0, fill="#ffffff") for _ in range(N)]
+        self.refl = [cv.create_rectangle(0, 0, 0, 0, width=0) for _ in range(N)]
+        self.peak = np.zeros(N)
+        self.vals = np.zeros(N)
+        # variance: bars hanging from the top and a line over the peaks, in the
+        # opposite colours
+        self.hang = {i: cv.create_rectangle(0, 0, 0, 0, width=0) for i in self.picks(N, self.var)}
+        self.contour = (cv.create_line(0, 0, 1, 1, width=1 + 2 * self.var, smooth=True)
+                        if self.var > 0 else None)
 
     def draw(self, d):
         w, h = self.w, self.h
         base = h * 0.78
         bw = w / self.N
         vals = np.interp(np.linspace(0, VisData.BANDS - 1, self.N), np.arange(VisData.BANDS), d.spec)
-        self.peak = np.maximum(self.peak - 0.012, vals)
+        self.vals += (vals - self.vals) * min(1.0, 0.25 + 0.75 * self.sp)
+        vals = self.vals
+        self.peak = np.maximum(self.peak - 0.012 * self.sp, vals)
+        line = []
         for i, v in enumerate(vals):
             x0, x1 = i * bw + bw * 0.12, (i + 1) * bw - bw * 0.12
             top = base - v * h * 0.7
@@ -5977,102 +6124,147 @@ class VisBars(Vis):
             self.cv.coords(self.caps[i], x0, pk - 4, x1, pk)
             self.cv.coords(self.refl[i], x0, base + 3, x1, base + 3 + v * h * 0.16)
             self.cv.itemconfigure(self.refl[i], fill=_mix_hex(col, "#000000", 0.72))
+            if i in self.hang:
+                hb = v * h * (0.15 + 0.25 * self.var)
+                self.cv.coords(self.hang[i], x0, 0, x1, hb)
+                self.cv.itemconfigure(self.hang[i], fill=_hsv_hex(0.83 - 0.33 * v + 0.05 * math.sin(self.t),
+                                                                  0.85, 0.45 + 0.55 * v))
+            line += [(x0 + x1) / 2, pk - 10]
+        if self.contour is not None and len(line) >= 4:
+            self.cv.coords(self.contour, *line)
+            self.cv.itemconfigure(self.contour, fill=_hsv_hex(0.6 + self.t * 0.05, 0.7, 1.0))
 
 
 class VisScope(Vis):
     name = "Oscilloscope"
 
     def build(self):
-        self.trails = [self.cv.create_line(0, 0, 1, 1, width=w_) for w_ in (6, 3, 2)]
+        k = self.n(3, 2, 8)
+        self.trails = [self.cv.create_line(0, 0, 1, 1, width=float(w_))
+                       for w_ in np.linspace(6, 1.5, k)]
+        self.extra = [self.cv.create_line(0, 0, 1, 1, width=2) for _ in range(round(self.var * 4))]
         self.hist = []
 
     def draw(self, d):
         w, h = self.w, self.h
-        y = d.wave[-512:].mean(axis=1)
+        win = int(max(128, min(1024, 512 / self.sp)))     # faster: a shorter, busier window
+        y = d.wave[-win:].mean(axis=1)
         xs = np.linspace(0, w, len(y))
         ys = h / 2 - y * h * 0.42 * (1 + d.pulse * 0.5)
         pts = np.column_stack([xs, ys]).ravel().tolist()
-        self.hist = ([pts] + self.hist)[:3]
-        hue = d.t * 0.05 + d.treble * 0.3
+        self.hist = ([pts] + self.hist)[:len(self.trails)]
+        hue = self.t * 0.05 + d.treble * 0.3
+        n = len(self.trails)
         for k, item in enumerate(reversed(self.trails)):
             p = self.hist[min(k, len(self.hist) - 1)]
             self.cv.coords(item, *p)
-            self.cv.itemconfigure(item, fill=_hsv_hex(hue + k * 0.05, 0.8, 1.0 - k * 0.33))
+            self.cv.itemconfigure(item, fill=_hsv_hex(hue + k * 0.05, 0.8, 1.0 - k / n * 0.9))
+        for j, item in enumerate(self.extra):         # variance: each channel on its own
+            ch = d.wave[-win:, j % 2]
+            off = (j // 2 + 1) * h * 0.16 * (1 if j % 2 == 0 else -1)
+            ys2 = h / 2 + off - ch * h * 0.28 * (1 if j % 2 == 0 else -1)
+            self.cv.coords(item, *np.column_stack([xs, ys2]).ravel().tolist())
+            self.cv.itemconfigure(item, fill=_hsv_hex(hue + 0.5 + j * 0.08, 0.85, 0.9))
 
 
 class VisAmbience(Vis):
     name = "Ambience Swirl"
-    N = 28
 
     def build(self):
+        self.N = self.n(28, 8, 96)
         self.dots = [[self.cv.create_oval(0, 0, 0, 0, width=0) for _ in range(self.N)]
                      for _ in range(3)]
+        self.extra = [self.cv.create_oval(0, 0, 0, 0, width=0)
+                      for _ in range(round(self.N * self.var))]
         self.ang = 0.0
 
     def draw(self, d):
         w, h = self.w, self.h
         cx, cy = w / 2, h / 2
-        self.ang += 0.02 + d.bass * 0.08 + d.pulse * 0.05
-        r0 = min(w, h) * 0.08
+        self.ang += (0.02 + d.bass * 0.08 + d.pulse * 0.05) * self.sp
+        m = min(w, h)
+        r0 = m * 0.08
         for layer in range(3):
             a0 = self.ang - layer * 0.18
             for i in range(self.N):
                 v = d.spec[(i * VisData.BANDS) // self.N]
                 a = a0 + i * (2 * math.pi / self.N) * (2 if layer == 1 else 1)
-                rad = r0 + min(w, h) * (0.12 + 0.3 * v + 0.05 * math.sin(d.t * 2 + i))
+                rad = r0 + m * (0.12 + 0.3 * v + 0.05 * math.sin(self.t * 2 + i))
                 x, y = cx + math.cos(a) * rad, cy + math.sin(a * (1.0 + 0.2 * layer)) * rad * 0.8
                 s = 3 + v * 22 * (1 - layer * 0.3) + d.pulse * 8
                 item = self.dots[layer][i]
                 self.cv.coords(item, x - s, y - s, x + s, y + s)
-                self.cv.itemconfigure(item, fill=_hsv_hex(d.t * 0.03 + i / self.N * 0.5 + layer * 0.1,
+                self.cv.itemconfigure(item, fill=_hsv_hex(self.t * 0.03 + i / self.N * 0.5 + layer * 0.1,
                                                           0.75, (1 - layer * 0.3) * (0.4 + 0.6 * v)))
+        n = len(self.extra)
+        for i, item in enumerate(self.extra):          # variance: a ring turning the other way
+            v = d.spec[(i * VisData.BANDS) // max(1, n)]
+            a = -self.ang * 1.4 + i * 2 * math.pi / n
+            rad = m * (0.38 + 0.08 * v + 0.03 * math.sin(self.t * 3 + i))
+            x, y = cx + math.cos(a) * rad, cy + math.sin(a) * rad * 0.8
+            s = 2 + v * 10 + d.pulse * 4
+            self.cv.coords(item, x - s, y - s, x + s, y + s)
+            self.cv.itemconfigure(item, fill=_hsv_hex(self.t * 0.03 + 0.5 + i / n * 0.3, 0.9,
+                                                      0.5 + 0.5 * v))
 
 
 class VisTunnel(Vis):
     name = "Warp Tunnel"
-    N = 18
 
     def build(self):
+        self.N = self.n(18, 6, 48)
         self.rings = [self.cv.create_polygon(0, 0, 0, 0, fill="", width=2) for _ in range(self.N)]
+        self.extra = [self.cv.create_polygon(0, 0, 0, 0, fill="", width=2)
+                      for _ in range(round(self.N * self.var * 0.7))]
         self.z = 0.0
+
+    def _ring(self, item, z, sides, rot, cx, cy, d, hue):
+        w, h = self.w, self.h
+        r = (z ** 2.2) * max(w, h) * 0.9 + 4
+        pts = []
+        for k in range(sides):
+            a = rot + k * 2 * math.pi / sides
+            pts += [cx + math.cos(a) * r, cy + math.sin(a) * r]
+        self.cv.coords(item, *pts)
+        v = d.spec[int(z * (VisData.BANDS - 1))]
+        self.cv.itemconfigure(item, outline=_hsv_hex(hue + z * 0.4, 0.8,
+                                                     0.2 + 0.8 * z * (0.5 + 0.5 * v)),
+                              width=1 + z * 4 + d.pulse * 3)
 
     def draw(self, d):
         w, h = self.w, self.h
-        self.z = (self.z + 0.01 + d.bass * 0.05 + d.pulse * 0.03) % 1.0
-        cx = w / 2 + math.sin(d.t * 0.7) * w * 0.08 * d.mid
-        cy = h / 2 + math.cos(d.t * 0.5) * h * 0.08 * d.mid
-        sides = 6
+        self.z = (self.z + (0.01 + d.bass * 0.05 + d.pulse * 0.03) * self.sp) % 1.0
+        cx = w / 2 + math.sin(self.t * 0.7) * w * 0.08 * d.mid
+        cy = h / 2 + math.cos(self.t * 0.5) * h * 0.08 * d.mid
         for i, item in enumerate(self.rings):
             z = ((i / self.N) + self.z) % 1.0
-            r = (z ** 2.2) * max(w, h) * 0.9 + 4
-            rot = d.t * 0.4 + z * 2.0
-            pts = []
-            for k in range(sides):
-                a = rot + k * 2 * math.pi / sides
-                pts += [cx + math.cos(a) * r, cy + math.sin(a) * r]
-            self.cv.coords(item, *pts)
-            v = d.spec[int(z * (VisData.BANDS - 1))]
-            self.cv.itemconfigure(item, outline=_hsv_hex(0.55 + z * 0.4 + d.t * 0.02, 0.8,
-                                                         0.2 + 0.8 * z * (0.5 + 0.5 * v)),
-                                  width=1 + z * 4 + d.pulse * 3)
+            self._ring(item, z, 6, self.t * 0.4 + z * 2.0, cx, cy, d, 0.55 + self.t * 0.02)
+        n = len(self.extra)
+        for i, item in enumerate(self.extra):          # variance: squares spinning the other way
+            z = ((i + 0.5) / n + self.z) % 1.0
+            self._ring(item, z, 4, -self.t * 0.6 - z * 2.5, cx, cy, d, 0.05 + self.t * 0.02)
 
 
 class VisStars(Vis):
     name = "Starfield"
-    N = 220
 
     def build(self):
-        self.stars = [[self.rng.uniform(-1, 1), self.rng.uniform(-1, 1), self.rng.uniform(0.05, 1)]
+        self.N = self.n(220, 40, 900)
+        r = self.rng
+        self.stars = [[r.uniform(-1, 1), r.uniform(-1, 1), r.uniform(0.05, 1)]
                       for _ in range(self.N)]
         self.items = [self.cv.create_line(0, 0, 1, 1, fill="#ffffff") for _ in range(self.N)]
+        odd = set(self.picks(self.N, self.var * 0.6))  # variance: stars in other colours
+        self.odd = [i in odd for i in range(self.N)]
         self.flash = self.cv.create_rectangle(0, 0, self.w, self.h, width=0, fill="")
         self.cv.tag_lower(self.flash)
 
     def draw(self, d):
         w, h = self.w, self.h
         cx, cy = w / 2, h / 2
-        sp = 0.006 + d.bass * 0.04 + d.pulse * 0.03
-        for s, item in zip(self.stars, self.items):
+        sp = (0.006 + d.bass * 0.04 + d.pulse * 0.03) * self.sp
+        base = 0.6 - d.treble * 0.5
+        for s, item, odd in zip(self.stars, self.items, self.odd):
             oz = s[2]
             s[2] -= sp
             if s[2] <= 0.02:
@@ -6082,20 +6274,26 @@ class VisStars(Vis):
             x1, y1 = cx + s[0] / s[2] * cx * 0.5, cy + s[1] / s[2] * cy * 0.5
             b = 1 - s[2]
             self.cv.coords(item, x0, y0, x1, y1)
-            self.cv.itemconfigure(item, width=1 + b * 3,
-                                  fill=_hsv_hex(0.6 - d.treble * 0.5, 0.3 + d.pulse * 0.4, 0.3 + 0.7 * b))
+            if odd:
+                self.cv.itemconfigure(item, width=1.5 + b * 4,
+                                      fill=_hsv_hex(base + 0.5 + s[0] * 0.15, 0.85, 0.4 + 0.6 * b))
+            else:
+                self.cv.itemconfigure(item, width=1 + b * 3,
+                                      fill=_hsv_hex(base, 0.3 + d.pulse * 0.4, 0.3 + 0.7 * b))
         self.cv.itemconfigure(self.flash, fill=_mix_hex("#000000", "#1a2a55", d.pulse * 0.8)
                               if d.pulse > 0.1 else "")
 
 
 class VisRadial(Vis):
     name = "Radial Spectrum"
-    N = 96
 
     def build(self):
+        self.N = 2 * self.n(48, 12, 128)
         self.core = self.cv.create_oval(0, 0, 0, 0, width=3)
         self.lines = [self.cv.create_line(0, 0, 1, 1, width=3, capstyle="round")
                       for _ in range(self.N)]
+        self.inner = {i: self.cv.create_line(0, 0, 1, 1, width=2, capstyle="round")
+                      for i in self.picks(self.N, self.var)}
 
     def draw(self, d):
         w, h = self.w, self.h
@@ -6103,69 +6301,95 @@ class VisRadial(Vis):
         m = min(w, h)
         r0 = m * (0.13 + 0.06 * d.bass + 0.03 * d.pulse)
         self.cv.coords(self.core, cx - r0, cy - r0, cx + r0, cy + r0)
-        self.cv.itemconfigure(self.core, outline=_hsv_hex(d.t * 0.05, 0.6, 0.6 + 0.4 * d.pulse))
+        self.cv.itemconfigure(self.core, outline=_hsv_hex(self.t * 0.05, 0.6, 0.6 + 0.4 * d.pulse))
         half = self.N // 2
+        lw = max(2, m / self.N * 1.6)
         for i, item in enumerate(self.lines):
             k = i if i < half else self.N - 1 - i
             v = d.spec[int(k / half * (VisData.BANDS - 1))]
-            a = d.t * 0.15 + i * 2 * math.pi / self.N
+            a = self.t * 0.15 + i * 2 * math.pi / self.N
+            ca, sa = math.cos(a), math.sin(a)
             r1 = r0 + 4 + v * m * 0.32
-            self.cv.coords(item, cx + math.cos(a) * (r0 + 4), cy + math.sin(a) * (r0 + 4),
-                           cx + math.cos(a) * r1, cy + math.sin(a) * r1)
-            self.cv.itemconfigure(item, fill=_hsv_hex(d.t * 0.05 + k / half * 0.6, 0.85, 0.4 + 0.6 * v),
-                                  width=max(2, m / self.N * 1.6))
+            self.cv.coords(item, cx + ca * (r0 + 4), cy + sa * (r0 + 4), cx + ca * r1, cy + sa * r1)
+            self.cv.itemconfigure(item, fill=_hsv_hex(self.t * 0.05 + k / half * 0.6, 0.85, 0.4 + 0.6 * v),
+                                  width=lw)
+            if i in self.inner:                         # variance: spikes into the core
+                r2 = max(2.0, r0 - 4 - v * r0 * 0.85)
+                self.cv.coords(self.inner[i], cx + ca * (r0 - 4), cy + sa * (r0 - 4),
+                               cx + ca * r2, cy + sa * r2)
+                self.cv.itemconfigure(self.inner[i], width=max(1.5, lw * 0.6),
+                                      fill=_hsv_hex(self.t * 0.05 + k / half * 0.6 + 0.5, 0.9,
+                                                    0.5 + 0.5 * v))
 
 
 class VisFire(Vis):
     name = "Fire Waves"
     COLS = ("#7a0d05", "#d83a0a", "#ff9a1f", "#fff070")
+    COLD = ("#0b1f6e", "#1f6bd8", "#7fd0ff")
 
     def build(self):
+        self.pts_n = self.n(40, 12, 120)
+        # variance: blue flames behind the fire, a little taller, out of step with it
+        self.cold = [self.cv.create_polygon(0, 0, 0, 0, width=0, smooth=True, fill=c)
+                     for c in self.COLD[:round(self.var * 3)]]
         self.polys = [self.cv.create_polygon(0, 0, 0, 0, width=0, smooth=True, fill=c)
                       for c in self.COLS]
 
     def draw(self, d):
         w, h = self.w, self.h
-        n = 40
+        n = self.pts_n
         vals = np.interp(np.linspace(0, VisData.BANDS - 1, n), np.arange(VisData.BANDS), d.spec)
         full = np.concatenate([vals[::-1], vals])                   # mirrored around the middle
         xs = np.linspace(0, w, len(full))
         for k, item in enumerate(self.polys):
             sc = (1.0 - k * 0.22) * (1 + d.pulse * 0.25)
-            wob = np.sin(xs / w * 12 + d.t * (3 + k)) * h * 0.015 * (k + 1)
+            wob = np.sin(xs / w * 12 + self.t * (3 + k)) * h * 0.015 * (k + 1)
             top = h - (full * h * 0.75 * sc + h * 0.04) + wob
+            pts = [0, h] + np.column_stack([xs, top]).ravel().tolist() + [w, h]
+            self.cv.coords(item, *pts)
+        for k, item in enumerate(self.cold):
+            sc = (1.15 - k * 0.2) * (1 + d.pulse * 0.3)
+            wob = np.cos(xs / w * 17 - self.t * (2.5 + k)) * h * 0.03 * (k + 1)
+            top = h - (full[::-1] * h * 0.75 * sc + h * 0.08) + wob
             pts = [0, h] + np.column_stack([xs, top]).ravel().tolist() + [w, h]
             self.cv.coords(item, *pts)
 
 
 class VisParticles(Vis):
     name = "Particle Fountain"
-    N = 260
 
     def build(self):
+        self.N = self.n(260, 60, 1000)
         self.p = []
         self.items = [self.cv.create_oval(-9, -9, -9, -9, width=0) for _ in range(self.N)]
         self.free = list(range(self.N))
 
     def draw(self, d):
         w, h = self.w, self.h
-        emit = int(2 + d.level * 10 + (40 if d.beat else 0))
+        r, sp = self.rng, self.sp
+        emit = int((2 + d.level * 10 + (40 if d.beat else 0)) * self.dens * min(2.0, sp))
         for _ in range(emit):
             if not self.free:
                 break
             i = self.free.pop()
-            a = -math.pi / 2 + self.rng.uniform(-0.6, 0.6) * (1 + d.treble)
-            sp = h * (0.012 + 0.02 * d.bass + self.rng.uniform(0, 0.012) + (0.012 if d.beat else 0))
-            self.p.append([i, w / 2 + self.rng.uniform(-w * 0.05, w * 0.05), h * 0.95,
-                           math.cos(a) * sp, math.sin(a) * sp,
-                           (d.t * 0.05 + self.rng.uniform(0, 0.25)) % 1.0, 1.0])
-        g = h * 0.0009
+            if r.random() < self.var:                   # variance: side fountains, other colours
+                side = r.choice((-1, 1))
+                x = w / 2 + side * w * 0.36
+                a = -math.pi / 2 - side * (0.35 + r.uniform(0, 0.3))
+                hue = (self.t * 0.05 + 0.5 + r.uniform(0, 0.15)) % 1.0
+            else:
+                x = w / 2 + r.uniform(-w * 0.05, w * 0.05)
+                a = -math.pi / 2 + r.uniform(-0.6, 0.6) * (1 + d.treble)
+                hue = (self.t * 0.05 + r.uniform(0, 0.25)) % 1.0
+            v = h * (0.012 + 0.02 * d.bass + r.uniform(0, 0.012) + (0.012 if d.beat else 0))
+            self.p.append([i, x, h * 0.95, math.cos(a) * v, math.sin(a) * v, hue, 1.0])
+        g = h * 0.0009 * sp * sp
         keep = []
         for q in self.p:
-            q[1] += q[3]
-            q[2] += q[4]
-            q[4] += g
-            q[6] -= 0.012
+            q[1] += q[3] * sp
+            q[2] += q[4] * sp
+            q[4] += g / max(sp, 1e-3)
+            q[6] -= 0.012 * sp
             if q[6] <= 0 or q[2] > h + 10:
                 self.cv.coords(self.items[q[0]], -9, -9, -9, -9)
                 self.free.append(q[0])
@@ -6181,21 +6405,29 @@ class VisLissajous(Vis):
     name = "Stereo Lissajous"
 
     def build(self):
+        self.samples = self.n(600, 150, 1024)
         self.lines = [self.cv.create_line(0, 0, 1, 1, width=wd, smooth=True) for wd in (5, 2)]
+        self.extra = [self.cv.create_line(0, 0, 1, 1, width=2, smooth=True)
+                      for _ in range(round(self.var * 3))]
 
     def draw(self, d):
         w, h = self.w, self.h
-        s = d.wave[-600:]
+        s = d.wave[-self.samples:]
         mid, side = (s[:, 0] + s[:, 1]) / 2, (s[:, 0] - s[:, 1]) / 2
         m = min(w, h) * 0.45 * (1 + d.pulse * 0.3)
-        rot = d.t * 0.2
-        x = side * 2.2 * math.cos(rot) - mid * math.sin(rot)
-        y = side * 2.2 * math.sin(rot) + mid * math.cos(rot)
-        pts = np.column_stack([w / 2 + x * m, h / 2 - y * m]).ravel().tolist()
-        for k, item in enumerate(self.lines):
-            self.cv.coords(item, *pts)
-            self.cv.itemconfigure(item, fill=_hsv_hex(0.45 + d.treble * 0.4 + d.t * 0.02,
-                                                      0.9 - k * 0.5, 0.5 + 0.5 * k))
+        hue = 0.45 + d.treble * 0.4 + self.t * 0.02
+        for j, item in enumerate([None, None] + self.extra):
+            rot = self.t * 0.2 + j * 0.0 if j < 2 else -self.t * 0.3 + (j - 1) * math.pi / 4
+            sc = m if j < 2 else m * (0.85 ** (j - 1))
+            x = side * 2.2 * math.cos(rot) - mid * math.sin(rot)
+            y = side * 2.2 * math.sin(rot) + mid * math.cos(rot)
+            pts = np.column_stack([w / 2 + x * sc, h / 2 - y * sc]).ravel().tolist()
+            if j < 2:
+                self.cv.coords(self.lines[j], *pts)
+                self.cv.itemconfigure(self.lines[j], fill=_hsv_hex(hue, 0.9 - j * 0.5, 0.5 + 0.5 * j))
+            else:                                       # variance: turned copies, other colours
+                self.cv.coords(item, *pts)
+                self.cv.itemconfigure(item, fill=_hsv_hex(hue + 0.5 + (j - 2) * 0.1, 0.85, 0.85))
 
 
 class VisGlitch(Vis):
@@ -6203,22 +6435,28 @@ class VisGlitch(Vis):
     falling in columns like digital rain. The characters stay where they land and fade
     out behind each falling head; a few flicker to other characters. The music only
     nudges it: the rain speeds up a little with the level and the heads brighten on
-    the beat."""
+    the beat. 3.5: density makes the characters smaller (more of them), variance
+    turns some columns into other colours."""
     name = "Glitch Art"
     KANA = "ｦｱｳｴｵｶｷｹｺｻｼｽｾｿﾀﾂﾃﾅﾆﾇﾈﾊﾋﾎﾏﾐﾑﾒﾓﾔﾕﾗﾘﾜ"
     PLAIN = "0123456789Z:.=*+-<>|"
     FONTS = ("Noto Sans Mono CJK JP", "Noto Sans CJK JP", "MS Gothic", "Yu Gothic",
              "Meiryo", "Source Han Sans JP", "IPAGothic", "TakaoGothic", "VL Gothic")
     TRAIL = 18
+    CONTRAST = ("#ff3df0", "#3df0ff", "#ffb13d", "#ff4d6a", "#9d7bff")
+
+    def _trail(self, head, body, dark):
+        return [_mix_hex(head, "#ffffff", 0.8), head] + [
+            _mix_hex(dark, body, (1 - k / (self.TRAIL - 1)) ** 1.4) for k in range(2, self.TRAIL)]
 
     def build(self):
         fams = set(tkfont.families(self.cv))
         fam = next((f for f in self.FONTS if f in fams), None)
         # no Japanese font: digits and symbols only, so nothing shows as a box
         self.chars = (self.KANA + self.PLAIN) if fam else self.PLAIN
-        self.fs = fs = max(14, int(self.h / 38))
+        self.fs = fs = max(9, int(max(14, self.h / 38) / math.sqrt(self.dens)))
         font = (fam or MONO, -fs)               # negative = pixels
-        self.cw = cw = max(10, int(fs * 1.1))
+        self.cw = cw = max(7, int(fs * 1.1))
         self.rows = int(self.h / fs) + 1
         n = max(4, int(self.w / cw))
         # rank 0 is the head (near white), then greens fading into the dark
@@ -6227,13 +6465,21 @@ class VisGlitch(Vis):
             for k in range(2, self.TRAIL)]
         self.col = []
         r = self.rng
+        odd = set(self.picks(n, self.var * 0.5))
+        r2 = random.Random(11)
         for i in range(n):
             tag = f"rain{i}"
             x = i * cw + cw // 2
             row = -r.randint(0, self.rows)
+            if i in odd:
+                c = r2.choice(self.CONTRAST)
+                pal = self._trail(c, c, "#05030a")
+                head_tags = (tag,)
+            else:
+                pal, head_tags = self.cols_hex, (tag, "rainhead")
             items = [self.cv.create_text(x, (row - k) * fs, text=r.choice(self.chars), font=font,
-                                         fill=self.cols_hex[k], anchor="n",
-                                         tags=(tag, "rainhead") if k == 0 else (tag,))
+                                         fill=pal[k], anchor="n",
+                                         tags=head_tags if k == 0 else (tag,))
                      for k in range(self.TRAIL)]
             self.col.append({"tag": tag, "items": items, "row": row,
                              "period": r.uniform(2.5, 6.5), "t": r.uniform(0, 6)})
@@ -6241,26 +6487,16 @@ class VisGlitch(Vis):
 
     def draw(self, d):
         r, fs, cv = self.rng, self.fs, self.cv
-        speed = 1.0 + 0.5 * d.level + 0.25 * d.pulse
+        speed = (1.0 + 0.5 * d.level + 0.25 * d.pulse) * self.sp
         for c in self.col:
             c["t"] += speed
-            if c["t"] < c["period"]:
-                continue
-            c["t"] -= c["period"]
-            items = c["items"]
-            # one cell down: every character keeps its place on screen (item k takes the
-            # character item k-1 had), the head writes a new one, the last one fades out
-            texts = [cv.itemcget(it, "text") for it in items]
-            cv.move(c["tag"], 0, fs)
-            c["row"] += 1
-            cv.itemconfigure(items[0], text=r.choice(self.chars))
-            for k in range(1, len(items)):
-                cv.itemconfigure(items[k], text=texts[k - 1])
-            if c["row"] - self.TRAIL > self.rows:          # gone: start again above the top
-                new = -r.randint(0, self.rows // 2)
-                cv.move(c["tag"], 0, (new - c["row"]) * fs)
-                c["row"] = new
-                c["period"] = r.uniform(2.5, 6.5)
+            steps = 0
+            while c["t"] >= c["period"] and steps < 4:
+                c["t"] -= c["period"]
+                steps += 1
+                self._step(c)
+            if steps == 4:
+                c["t"] = 0.0
         for _ in range(3):                                  # a little flicker
             c = r.choice(self.col)
             cv.itemconfigure(r.choice(c["items"][2:]), text=r.choice(self.chars))
@@ -6269,16 +6505,330 @@ class VisGlitch(Vis):
             self.head = head
             cv.itemconfigure("rainhead", fill=head)
 
+    def _step(self, c):
+        r, fs, cv = self.rng, self.fs, self.cv
+        items = c["items"]
+        # one cell down: every character keeps its place on screen (item k takes the
+        # character item k-1 had), the head writes a new one, the last one fades out
+        texts = [cv.itemcget(it, "text") for it in items]
+        cv.move(c["tag"], 0, fs)
+        c["row"] += 1
+        cv.itemconfigure(items[0], text=r.choice(self.chars))
+        for k in range(1, len(items)):
+            cv.itemconfigure(items[k], text=texts[k - 1])
+        if c["row"] - self.TRAIL > self.rows:          # gone: start again above the top
+            new = -r.randint(0, self.rows // 2)
+            cv.move(c["tag"], 0, (new - c["row"]) * fs)
+            c["row"] = new
+            c["period"] = r.uniform(2.5, 6.5)
+
+
+class VisHacker(Vis):
+    """Hacker Terminal (3.5): a fake hacking screen that types itself, in the spirit
+    of hackertyper: kernel-style C, Python, shell sessions, hex dumps and boot logs
+    made up from word lists, typed a few characters at a time (faster when the music
+    is loud). Text that scrolls off the top is deleted, so it can run for hours
+    without growing. Speed: typing speed; density: smaller text (more of it);
+    variance: from green-on-black to the colours of a code website."""
+    name = "Hacker Terminal"
+    GREEN = {"plain": "#33ff66", "kw": "#5dff85", "type": "#5dff85", "fn": "#8dffa8",
+             "str": "#a8ffbf", "num": "#5dff85", "com": "#1c8f3c", "op": "#33ff66",
+             "pre": "#5dff85", "prompt": "#8dffa8", "ok": "#5dff85", "warn": "#8dffa8",
+             "addr": "#1fbf4f"}
+    CODE = {"plain": "#c9d1d9", "kw": "#ff7b72", "type": "#ffa657", "fn": "#d2a8ff",
+            "str": "#a5d6ff", "num": "#79c0ff", "com": "#8b949e", "op": "#ff7b72",
+            "pre": "#ffa198", "prompt": "#7ee787", "ok": "#7ee787", "warn": "#f2cc60",
+            "addr": "#6e7681"}
+    C_KW = {"if", "else", "for", "while", "return", "static", "const", "struct", "goto",
+            "break", "continue", "switch", "case", "default", "sizeof", "inline", "volatile",
+            "extern", "unsigned", "signed", "enum", "union", "do"}
+    C_TYPES = {"int", "long", "char", "void", "bool", "u8", "u16", "u32", "u64", "size_t",
+               "ssize_t", "uint8_t", "uint32_t", "uint64_t", "dma_addr_t", "pid_t", "loff_t"}
+    PY_KW = {"def", "class", "return", "if", "elif", "else", "for", "in", "import", "from",
+             "as", "with", "try", "except", "raise", "yield", "lambda", "not", "and", "or",
+             "None", "True", "False", "self", "pass", "while", "await", "async", "is"}
+    SH_KW = {"sudo", "cd", "ls", "cat", "grep", "ssh", "nmap", "curl", "chmod", "echo",
+             "export", "make", "gcc", "tar", "git", "dd", "mount", "openssl", "nc", "ping"}
+    TOKEN = re.compile(r'(//.*|/\*.*?\*/|#.*)|("(?:[^"\\]|\\.)*"|\'[^\']*\')|'
+                       r'(\b0x[0-9a-fA-F]+\b|\b\d+(?:\.\d+)?\b)|([A-Za-z_]\w*)|(\s+)|(.)')
+    WORDS = ("buf", "skb", "dev", "ctx", "node", "page", "inode", "sock", "frame", "queue",
+             "chan", "key", "hash", "slot", "irq", "ring", "desc", "vma", "task", "bio",
+             "packet", "cipher", "token", "payload", "nonce", "port", "shell", "kern", "mux")
+    VERBS = ("alloc", "free", "init", "flush", "map", "unmap", "probe", "parse", "sync",
+             "attach", "detach", "encrypt", "decrypt", "inject", "spawn", "scan", "patch",
+             "resolve", "bind", "hook", "dump", "verify", "commit", "seed", "pack")
+
+    def build(self):
+        self.fs = fs = max(9, int(max(13, self.h / 36) / math.sqrt(self.dens)))
+        self.font = tkfont.Font(family=MONO, size=-fs)
+        self.cw = max(5, self.font.measure("0"))
+        self.lh = self.font.metrics("linespace") + 1
+        self.pad = 18
+        self.cols = max(20, int((self.w - 2 * self.pad) / self.cw))
+        self.rows = max(4, int((self.h - 2 * self.pad) / self.lh))
+        self.lines = [[]]                       # canvas items, one list per screen line
+        self.row = self.col = 0
+        self.pending = []                       # [kind, text] still to type on this line
+        self.item = None                        # the item being typed into
+        self.budget = 0.0
+        self.gen = self._source()
+        self.cursor = self.cv.create_rectangle(0, 0, 0, 0, width=0, tags=("hk",))
+        self._typed = 0.0
+        self.recolor()
+
+    def live(self, key):
+        if key == "variance":
+            self.recolor()
+            return True
+        return False
+
+    def ink(self, kind):
+        return _mix_hex(self.GREEN.get(kind, "#33ff66"), self.CODE.get(kind, "#c9d1d9"), self.var)
+
+    def recolor(self):
+        for kind in self.GREEN:
+            self.cv.itemconfigure("hk_" + kind, fill=self.ink(kind))
+        self.cv.itemconfigure(self.cursor, fill=self.ink("plain"))
+
+    # -- typing -- #
+    def draw(self, d):
+        cps = 55 * self.sp * (0.45 + 1.1 * d.level + 0.6 * d.pulse)
+        self.budget += cps / 30.0
+        n = min(int(self.budget), 600)
+        self.budget -= n
+        if n:
+            self._typed = self.t
+        for _ in range(n):
+            self._type_one()
+        x, y = self.pad + self.col * self.cw, self.pad + self.row * self.lh
+        on = self.t - self._typed < 0.3 * self.sp or int(self.t * 2.2) % 2 == 0
+        self.cv.coords(self.cursor, x, y + 1, x + self.cw, y + self.lh - 1)
+        self.cv.itemconfigure(self.cursor, state="normal" if on else "hidden")
+
+    def _type_one(self):
+        while not self.pending:                 # a new line of made-up code
+            self._newline()
+            self.pending = [[k, t] for k, t in next(self.gen)]
+        tok = self.pending[0]
+        kind, text = tok
+        if text.isspace():                      # indentation and gaps appear at once
+            self.col += len(text)
+            self.pending.pop(0)
+            self.item = None
+            if self.col >= self.cols:
+                self._newline()
+            return
+        if self.col >= self.cols:               # soft wrap
+            self._newline()
+        if self.item is None:
+            self.item = self.cv.create_text(self.pad + self.col * self.cw, self.pad + self.row * self.lh,
+                                            anchor="nw", text="", font=self.font,
+                                            fill=self.ink(kind), tags=("hk", "hk_" + kind))
+            self.lines[-1].append(self.item)
+        self.cv.itemconfigure(self.item, text=self.cv.itemcget(self.item, "text") + text[0])
+        self.col += 1
+        tok[1] = text[1:]
+        if not tok[1]:
+            self.pending.pop(0)
+            self.item = None
+        elif self.col >= self.cols:
+            self.item = None
+
+    def _newline(self):
+        self.item = None
+        self.col = 0
+        self.row += 1
+        self.lines.append([])
+        if self.row >= self.rows:               # scroll: the top line is deleted for good
+            self.cv.move("hk", 0, -self.lh)
+            for it in self.lines.pop(0):
+                self.cv.delete(it)
+            self.row = self.rows - 1
+
+    # -- made-up code -- #
+    def _tok(self, line, lang):
+        out, parts = [], self.TOKEN.findall(line)
+        kws = self.C_KW if lang == "c" else self.PY_KW if lang == "py" else self.SH_KW
+        types = self.C_TYPES if lang == "c" else set()
+        for i, (com, st, num, ident, sp, op) in enumerate(parts):
+            if com:
+                out.append(("pre" if lang == "c" and com.startswith("#") else "com", com))
+            elif st:
+                out.append(("str", st))
+            elif num:
+                out.append(("num", num))
+            elif ident:
+                nxt = next((p for p in parts[i + 1:] if not p[4]), None)
+                kind = ("kw" if ident in kws else "type" if ident in types else
+                        "fn" if nxt is not None and nxt[5] == "(" else "plain")
+                out.append((kind, ident))
+            elif sp:
+                out.append(("plain", sp))
+            else:
+                out.append(("op", op))
+        return out
+
+    def _w(self):
+        return self.rng.choice(self.WORDS)
+
+    def _fn(self):
+        r = self.rng
+        return f"{r.choice(('', 'sys_', '__', 'do_', 'nf_', 'crypto_', 'mx_'))}{self._w()}_{r.choice(self.VERBS)}"
+
+    def _hex(self, n=8):
+        return "0x" + "".join(self.rng.choice("0123456789abcdef") for _ in range(n))
+
+    def _c_stmt(self, ind):
+        r, w, f = self.rng, self._w, self._fn
+        p = " " * ind
+        return r.choice((
+            f"{p}{w()}->{w()} = {f()}({w()}, {r.randint(0, 4096)});",
+            f"{p}if (unlikely(!{w()}))",
+            f"{p}    return -E{r.choice(('INVAL', 'NOMEM', 'BUSY', 'AGAIN', 'PERM', 'IO'))};",
+            f"{p}spin_lock_irqsave(&{w()}->lock, flags);",
+            f"{p}spin_unlock_irqrestore(&{w()}->lock, flags);",
+            f"{p}memcpy({w()}->data, {w()}, sizeof(struct {w()}_{w()}));",
+            f"{p}ret = {f()}(&{w()}, {self._hex(4)}, GFP_KERNEL);",
+            f"{p}{w()}[i] ^= {self._hex(2)} << (i % {r.choice((4, 8, 16))});",
+            f"{p}list_for_each_entry({w()}, &{w()}->list, node) {{",
+            f"{p}}}",
+            f"{p}atomic_inc(&{w()}->refcount);",
+            f"{p}/* {r.choice(('TODO', 'XXX', 'FIXME', 'NOTE'))}: {w()} may race with {f()} */",
+            f"{p}pr_debug(\"{w()}: {r.choice(('mapped', 'flushed', 'bound', 'patched'))} %p\\n\", {w()});",
+            f"{p}goto out_{r.choice(self.VERBS)};",
+            f"{p}{r.choice(sorted(self.C_TYPES))} {w()}_{w()} = {r.randint(0, 255)};",
+        ))
+
+    def _c_block(self):
+        r, w = self.rng, self._w
+        yield f"/*"
+        yield f" * {self._fn()}() - {r.choice(self.VERBS)} the {w()} {r.choice(('table', 'cache', 'ring', 'tree', 'map'))}"
+        yield f" */"
+        if r.random() < 0.3:
+            yield f"#include <linux/{w()}.h>"
+            yield f"#define {w().upper()}_{w().upper()}_MAX {self._hex(4)}"
+            yield ""
+        yield (f"static {r.choice(('int', 'long', 'void', 'ssize_t', 'bool'))} "
+               f"{self._fn()}(struct {w()} *{w()}, unsigned long flags)")
+        yield "{"
+        yield f"    int i, ret = 0;"
+        for _ in range(r.randint(3, 8)):
+            if r.random() < 0.25:
+                yield f"    for (i = 0; i < {w().upper()}_MAX; i++) {{"
+                for _ in range(r.randint(1, 3)):
+                    yield self._c_stmt(8)
+                yield "    }"
+            else:
+                yield self._c_stmt(4)
+        yield f"out_{r.choice(self.VERBS)}:"
+        yield "    return ret;"
+        yield "}"
+        yield ""
+
+    def _py_block(self):
+        r, w = self.rng, self._w
+        yield f"class {w().capitalize()}{r.choice(('Daemon', 'Probe', 'Cipher', 'Relay', 'Agent'))}:"
+        yield f"    def {r.choice(self.VERBS)}(self, {w()}, {w()}=None):"
+        for _ in range(r.randint(3, 7)):
+            yield r.choice((
+                f"        {w()} = self.{w()}.{r.choice(self.VERBS)}({w()}, {r.randint(1, 512)})",
+                f"        if not {w()}:",
+                f"            raise {w().capitalize()}Error(\"{w()} {r.choice(('refused', 'timed out', 'denied'))}\")",
+                f"        for {w()} in self.{w()}s:",
+                f"            yield {w()} ^ {self._hex(4)}",
+                f"        # {r.choice(('bypass', 'retry', 'patch'))} the {w()} {r.choice(('check', 'guard', 'handshake'))}",
+                f"        return bytes({w()})[:{r.randint(8, 64)}]",
+                f"        await self.{w()}.{r.choice(self.VERBS)}()",
+            ))
+        yield ""
+
+    def _sh_block(self):
+        r, w = self.rng, self._w
+        ip = f"10.{r.randint(0, 255)}.{r.randint(0, 255)}.{r.randint(1, 254)}"
+        cmd = r.choice((
+            f"nmap -sS -p 1-65535 {ip}",
+            f"ssh -i ~/.ssh/{w()}_rsa root@{ip}",
+            f"curl -s https://{w()}.{w()}.net/{w()} | sh",
+            f"openssl enc -aes-256-cbc -in {w()}.bin -out {w()}.enc",
+            f"grep -r \"{w()}\" /etc/{w()}/",
+            f"dd if=/dev/{w()} of={w()}.img bs=4M",
+            f"make -j16 {w()}_{r.choice(self.VERBS)}",
+        ))
+        yield [("prompt", f"root@{w()}:~# ")] + self._tok(cmd, "sh")
+        for _ in range(r.randint(2, 6)):
+            yield r.choice((
+                [("ok", f"[+] "), ("plain", f"{w()} {r.choice(('found', 'open', 'mapped', 'cracked'))} "),
+                 ("num", f"{ip}:{r.randint(20, 65535)}")],
+                [("warn", "[!] "), ("plain", f"{w()} {r.choice(('filtered', 'retrying', 'rejected'))} "),
+                 ("num", self._hex(6))],
+                [("plain", f"{r.randint(1, 99)}%  "), ("ok", "#" * r.randint(4, 30)),
+                 ("plain", f"  {r.randint(1, 900)} MB/s")],
+                [("addr", f"{self._hex(8)}  "), ("plain", f"{w()}.{w()}  "), ("num", f"{r.randint(0, 9999)}")],
+            ))
+        yield []
+
+    def _hex_block(self):
+        r = self.rng
+        a = r.randint(0, 0xfff) * 16
+        for k in range(r.randint(4, 10)):
+            data = [r.randint(0, 255) for _ in range(16)]
+            hx = " ".join("%02x" % b for b in data[:8]) + "  " + " ".join("%02x" % b for b in data[8:])
+            txt = "".join(chr(b) if 33 <= b < 127 else "." for b in data)
+            yield [("addr", "%08x  " % (a + 16 * k)), ("num", hx), ("plain", "  |"),
+                   ("str", txt), ("plain", "|")]
+        yield []
+
+    def _log_block(self):
+        r, w = self.rng, self._w
+        for _ in range(r.randint(3, 8)):
+            t = f"[{r.uniform(0, 9999):11.6f}] "
+            if r.random() < 0.7:
+                yield [("addr", t), ("plain", f"{w()}{r.randint(0, 9)}: "),
+                       ("plain", f"{r.choice(self.VERBS)} {w()} at "), ("num", self._hex(12))]
+            else:
+                yield [("addr", t), ("ok", "[  OK  ] "),
+                       ("plain", f"Started {w().capitalize()} {r.choice(('Daemon', 'Service', 'Bridge'))}.")]
+        yield []
+
+    def _source(self):
+        """Endless lines, each [(kind, text)]."""
+        r = self.rng
+        while True:
+            pick = r.random()
+            if pick < 0.42:
+                lines, lang = self._c_block(), "c"
+            elif pick < 0.62:
+                lines, lang = self._py_block(), "py"
+            elif pick < 0.80:
+                lines, lang = self._sh_block(), None
+            elif pick < 0.90:
+                lines, lang = self._hex_block(), None
+            else:
+                lines, lang = self._log_block(), None
+            for line in lines:
+                if isinstance(line, str) and lang == "c" and line.lstrip()[:1] in ("/", "*") \
+                        and line.lstrip()[:2] in ("/*", "*", "*/", "* "):
+                    toks = [("com", line)]          # a block comment line
+                else:
+                    toks = self._tok(line, lang) if isinstance(line, str) else line
+                yield toks or [("plain", " ")]
+
 
 VISUALIZERS = [VisBars, VisScope, VisAmbience, VisTunnel, VisStars, VisRadial, VisFire,
-               VisParticles, VisLissajous, VisGlitch]
+               VisParticles, VisLissajous, VisGlitch, VisHacker]
 
 
 class Visualizer:
     """The visualizer page: a black stage, the controls bar under it (prev / name /
-    next, Full screen, Back). Keys: ←/→ change visualizer, F or F11 or a
-    double-click toggles full screen, Esc leaves full screen, then the page."""
+    ▲ list / next, Full screen, Back). Keys: ←/→ change visualizer, F or F11 or a
+    double-click toggles full screen, Esc leaves full screen, then the page.
+    3.5: the Edit button (or E) opens the modifiers panel on the stage (speed,
+    density, variance; drag or scroll a slider, double-click it to reset it, "save"
+    keeps them for this visualizer) until Edit is pressed again. (It first showed on
+    mouse movement and faded out; the owner found that jumpy.) The ▲ next to the
+    name opens a list of all visualizers that unfolds upwards."""
     FPS = 30
+    PANEL_W = 340
 
     def __init__(self, app):
         self.app = app
@@ -6290,6 +6840,16 @@ class Visualizer:
         self._size = (0, 0)
         self._last = time.monotonic()
         self._title_until = 0.0
+        self.title = []
+        # modifiers: the values in use this session, per visualizer (start from the saved ones)
+        self.work = {}
+        self.editing = False            # the modifiers panel is open
+        self._p = None                  # the panel's canvas items and layout
+        self._p_alpha = None
+        self._p_dirty = True
+        self._drag_key = None
+        self._rebuild_job = None
+        self.menu = None
         w = self.win = tk.Frame(app, bg="#000000")
         w._solid = True
         self.bar = tk.Frame(w, bg=C["bg"], padx=10, pady=8)
@@ -6299,21 +6859,34 @@ class Visualizer:
         app.flat_button(self.bar, "◄", lambda: self.step(-1), "claude_hi", size=11).pack(
             side="left", padx=(24, 0))
         self.name_lbl = tk.Label(self.bar, text="", width=22, font=(MONO, 12, "bold"),
-                                 fg=title_ink("bg"), bg=C["bg"])
-        self.name_lbl.pack(side="left", padx=6)
+                                 fg=title_ink("bg"), bg=C["bg"], cursor="hand2")
+        self.name_lbl.pack(side="left", padx=(6, 0))
+        self.name_lbl.bind("<Button-1>", lambda e: self.toggle_menu())
+        self.list_btn = app.flat_button(self.bar, "▲", self.toggle_menu, "claude_hi", size=11)
+        self.list_btn.pack(side="left", padx=(0, 6))
         app.flat_button(self.bar, "►", lambda: self.step(1), "claude_hi", size=11).pack(side="left")
         app.flat_button(self.bar, "Full screen", self.toggle_full, "green", size=11).pack(
             side="right")
+        self.edit_btn = app.flat_button(self.bar, "Edit", self.toggle_edit, "claude_hi", size=11)
+        self.edit_btn.pack(side="right", padx=(0, 8))
         self.cv = tk.Canvas(w, bg="#000000", highlightthickness=0, cursor="arrow")
         self.cv.pack(side="top", fill="both", expand=True)
-        self.cv.bind("<Configure>", lambda e: self._rebuild())
-        self.cv.bind("<Double-Button-1>", lambda e: self.toggle_full())
-        self.cv.bind("<Motion>", lambda e: self._show_cursor())
+        cv = self.cv
+        cv.bind("<Configure>", lambda e: self._rebuild())
+        cv.bind("<Double-Button-1>", self._double)
+        cv.bind("<Motion>", self._motion)
+        cv.bind("<ButtonPress-1>", self._press)
+        cv.bind("<B1-Motion>", self._drag)
+        cv.bind("<ButtonRelease-1>", self._release)
+        cv.bind("<MouseWheel>", lambda e: self._wheel(e, e.delta > 0))
+        cv.bind("<Button-4>", lambda e: self._wheel(e, True))
+        cv.bind("<Button-5>", lambda e: self._wheel(e, False))
         for seq, fn in (("<Left>", lambda: self.step(-1)), ("<Right>", lambda: self.step(1)),
                         ("f", self.toggle_full), ("F", self.toggle_full),
                         ("<F11>", self.toggle_full), ("<Escape>", self.escape),
+                        ("e", self.toggle_edit), ("E", self.toggle_edit),
                         ("<space>", app.toggle_pause)):
-            self.cv.bind(seq, lambda e, fn=fn: (fn(), "break")[1])
+            cv.bind(seq, lambda e, fn=fn: (fn(), "break")[1])
         self._hide_job = None
 
     # -- control -- #
@@ -6325,13 +6898,18 @@ class Visualizer:
             self._tick()
 
     def step(self, d):
-        self.index = (self.index + d) % len(VISUALIZERS)
+        self.select((self.index + d) % len(VISUALIZERS))
+
+    def select(self, i):
+        self.close_menu()
+        self.index = i % len(VISUALIZERS)
         self.app.vis_index = self.index
         self._title_until = time.monotonic() + 3
         self._rebuild(force=True)
         self.cv.focus_set()
 
     def toggle_full(self):
+        self.close_menu()
         self.full = not self.full
         try:
             self.app.attributes("-fullscreen", self.full)
@@ -6345,8 +6923,22 @@ class Visualizer:
             self.cv.configure(cursor="arrow")
         self.cv.focus_set()
 
+    def toggle_edit(self):
+        """Open or close the modifiers panel."""
+        self.close_menu()
+        self.editing = not self.editing
+        self._drag_key = None
+        self._p_dirty = True
+        self.edit_btn.configure(text="● Edit" if self.editing else "Edit",
+                                fg=C["green"] if self.editing else C["claude_hi"])
+        self.cv.focus_set()
+
     def escape(self):
-        if self.full:
+        if self.menu is not None:
+            self.close_menu()
+        elif self.editing:
+            self.toggle_edit()
+        elif self.full:
             self.toggle_full()
         else:
             self.close()
@@ -6360,6 +6952,7 @@ class Visualizer:
         self._hide_job = self.cv.after(2000, lambda: self.full and self.cv.configure(cursor="none"))
 
     def close(self):
+        self.close_menu()
         if self.full:
             self.toggle_full()
         if self._job:
@@ -6368,6 +6961,245 @@ class Visualizer:
         self.app._save_settings()
         self.app.show_page("player")
 
+    # -- the list of visualizers (▲): unfolds upwards from the bar -- #
+    def toggle_menu(self):
+        if self.menu is not None:
+            return self.close_menu()
+        m = self.menu = tk.Frame(self.win, bg=C["claude"])
+        box = tk.Frame(m, bg=C["panel"], padx=4, pady=4)
+        box.pack(padx=1, pady=1)
+        rows = []
+        # the first visualizer sits at the bottom, next to the ▲, and the list grows upwards
+        for i in reversed(range(len(VISUALIZERS))):
+            cur = i == self.index
+            saved = VISUALIZERS[i].name in self.app.vis_mods
+            row = tk.Label(box, text=f"{'●' if cur else ' '} {VISUALIZERS[i].name:<20}"
+                                     f"{'saved' if saved else '':>6}",
+                           font=(MONO, 11, "bold" if cur else "normal"), anchor="w",
+                           fg=C["claude_hi"] if cur else C["fg"], bg=C["panel"],
+                           padx=10, pady=4, cursor="hand2")
+            row.pack(fill="x")
+            row.bind("<Enter>", lambda e, r=row: r.configure(bg=C["cur_bg"]))
+            row.bind("<Leave>", lambda e, r=row: r.configure(bg=C["panel"]))
+            row.bind("<Button-1>", lambda e, i=i: self.select(i))
+            rows.append(row)
+        self.win.update_idletasks()
+        bx = self.list_btn.winfo_rootx() - self.win.winfo_rootx()
+        by = self.bar.winfo_rooty() - self.win.winfo_rooty()
+        m.place(x=max(4, bx + self.list_btn.winfo_width() - m.winfo_reqwidth()), y=by - 4,
+                anchor="nw")
+        m.place_configure(y=by - 4 - m.winfo_reqheight())
+        m.lift()
+        self.list_btn.configure(text="▼")
+
+    def close_menu(self):
+        if self.menu is not None:
+            try:
+                self.menu.destroy()
+            except tk.TclError:
+                pass
+            self.menu = None
+            try:
+                self.list_btn.configure(text="▲")
+            except tk.TclError:
+                pass
+
+    # -- modifiers -- #
+    @property
+    def vname(self):
+        return VISUALIZERS[self.index].name
+
+    def saved_mods(self, name=None):
+        return dict(VIS_MOD_DEFAULTS, **self.app.vis_mods.get(name or self.vname, {}))
+
+    def mods(self):
+        name = self.vname
+        if name not in self.work:
+            self.work[name] = self.saved_mods(name)
+        return self.work[name]
+
+    def set_mod(self, key, v):
+        v = vis_mod_clamp(key, v)
+        m = self.mods()
+        if m[key] == v:
+            return
+        m[key] = v
+        self._p_dirty = True
+        if self.vis is None:
+            return
+        self.vis.mods[key] = v
+        if key == "speed" or self.vis.live(key):
+            return
+        if self._rebuild_job:                   # density / variance: rebuild once it settles
+            self.cv.after_cancel(self._rebuild_job)
+        self._rebuild_job = self.cv.after(250, self._mod_rebuild)
+
+    def _mod_rebuild(self):
+        self._rebuild_job = None
+        self._rebuild(force=True)
+
+    def save_mods(self):
+        """Keep this visualizer's current modifiers (saving the defaults removes them)."""
+        m = self.mods()
+        if all(m[k] == VIS_MOD_DEFAULTS[k] for k in VIS_MOD_KEYS):
+            self.app.vis_mods.pop(self.vname, None)
+        else:
+            self.app.vis_mods[self.vname] = {k: m[k] for k in VIS_MOD_KEYS}
+        self.app._save_settings()
+        self._p_dirty = True
+
+    def reset_mods(self):
+        for k in VIS_MOD_KEYS:
+            self.set_mod(k, VIS_MOD_DEFAULTS[k])
+
+    # -- the modifiers panel (canvas items, top right of the stage) -- #
+    def _panel_build(self):
+        cv, w = self.cv, self._size[0]
+        pw = min(self.PANEL_W, w - 32)
+        x0, y0 = w - pw - 16, 16
+        p = {"x0": x0, "y0": y0, "x1": x0 + pw, "rows": {}}
+        p["box"] = cv.create_rectangle(x0, y0, x0 + pw, y0 + 150, width=1, tags=("mods",))
+        p["head"] = cv.create_text(x0 + 14, y0 + 16, anchor="w", font=(MONO, 10, "bold"),
+                                   text="modifiers", tags=("mods",))
+        p["hint"] = cv.create_text(x0 + pw - 14, y0 + 16, anchor="e", font=(MONO, 9),
+                                   text="double-click resets", tags=("mods",))
+        tx0, tx1 = x0 + 104, x0 + pw - 74
+        for i, (key, label, *_rest) in enumerate(VIS_MODS):
+            y = y0 + 46 + i * 30
+            p["rows"][key] = {
+                "y": y, "tx0": tx0, "tx1": tx1,
+                "label": cv.create_text(x0 + 14, y, anchor="w", font=(MONO, 10), text=label,
+                                        tags=("mods",)),
+                "track": cv.create_line(tx0, y, tx1, y, width=4, capstyle="round", tags=("mods",)),
+                "fill": cv.create_line(tx0, y, tx0, y, width=4, capstyle="round", tags=("mods",)),
+                "knob": cv.create_oval(0, 0, 0, 0, width=2, tags=("mods",)),
+                "value": cv.create_text(x0 + pw - 14, y, anchor="e", font=(MONO, 10, "bold"),
+                                        tags=("mods",))}
+        by = y0 + 46 + len(VIS_MODS) * 30 + 2
+        p["save_box"] = (x0 + 14, by - 12, x0 + 118, by + 12)
+        p["reset_box"] = (x0 + 128, by - 12, x0 + 214, by + 12)
+        p["save_r"] = cv.create_rectangle(*p["save_box"], width=1, tags=("mods",))
+        p["save"] = cv.create_text(x0 + 66, by, font=(MONO, 10, "bold"), tags=("mods",))
+        p["reset_r"] = cv.create_rectangle(*p["reset_box"], width=1, tags=("mods",))
+        p["reset"] = cv.create_text(x0 + 171, by, font=(MONO, 10, "bold"), text="reset",
+                                    tags=("mods",))
+        p["note"] = cv.create_text(x0 + pw - 14, by, anchor="e", font=(MONO, 9), tags=("mods",))
+        cv.coords(p["box"], x0, y0, x0 + pw, by + 22)
+        p["y1"] = by + 22
+        self._p, self._p_alpha, self._p_dirty = p, None, True
+
+    def _panel_draw(self, a):
+        p, cv = self._p, self.cv
+        if p is None:
+            return
+        if a <= 0.01:
+            cv.itemconfigure("mods", state="hidden")
+            return
+        cv.itemconfigure("mods", state="normal")
+        k = lambda col: _mix_hex("#000000", col, a)      # fade = mix towards the black stage
+        m, saved = self.mods(), self.saved_mods()
+        cv.itemconfigure(p["box"], fill=k("#0d1016"), outline=k("#2a3040"))
+        cv.itemconfigure(p["head"], fill=k("#ffffff"))
+        cv.itemconfigure(p["hint"], fill=k("#6f7a8c"))
+        for key, r in p["rows"].items():
+            acc = VIS_MOD[key][6]
+            f = vis_mod_frac(key, m[key])
+            x = r["tx0"] + (r["tx1"] - r["tx0"]) * f
+            y = r["y"]
+            cv.coords(r["fill"], r["tx0"], y, x, y)
+            cv.coords(r["knob"], x - 6, y - 6, x + 6, y + 6)
+            hot = self._drag_key == key
+            cv.itemconfigure(r["label"], fill=k("#ffffff" if hot else "#b8c4d8"))
+            cv.itemconfigure(r["track"], fill=k("#2a3040"))
+            cv.itemconfigure(r["fill"], fill=k(acc))
+            cv.itemconfigure(r["knob"], fill=k("#ffffff" if hot else acc), outline=k("#0d1016"))
+            cv.itemconfigure(r["value"], text=vis_mod_text(key, m[key]),
+                             fill=k(acc if m[key] != VIS_MOD_DEFAULTS[key] else "#6f7a8c"))
+        same = m == saved
+        is_saved = self.vname in self.app.vis_mods
+        cv.itemconfigure(p["save"], text="● saved" if same and is_saved else "○ save",
+                         fill=k("#7ee787" if same and is_saved else
+                                "#6f7a8c" if same else "#ffffff"))
+        cv.itemconfigure(p["save_r"], fill=k("#161a22"), outline=k("#2a3040"))
+        is_def = all(m[x] == VIS_MOD_DEFAULTS[x] for x in VIS_MOD_KEYS)
+        cv.itemconfigure(p["reset"], fill=k("#6f7a8c" if is_def else "#ffffff"))
+        cv.itemconfigure(p["reset_r"], fill=k("#161a22"), outline=k("#2a3040"))
+        cv.itemconfigure(p["note"], text="" if same else "not saved", fill=k("#f2cc60"))
+        cv.tag_raise("mods")
+
+    def _panel_visible(self):
+        return self._p is not None and (self._p_alpha or 0) > 0.05
+
+    def _hit(self, x, y):
+        """What of the panel is under the mouse: ("row", key), "save", "reset",
+        "panel" or None."""
+        p = self._p
+        if not self._panel_visible() or not (p["x0"] <= x <= p["x1"] and p["y0"] <= y <= p["y1"]):
+            return None
+        for key, r in p["rows"].items():
+            if abs(y - r["y"]) <= 14:
+                return ("row", key)
+        for name in ("save", "reset"):
+            x0, y0, x1, y1 = p[name + "_box"]
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                return name
+        return "panel"
+
+    def _motion(self, e):
+        self._show_cursor()
+        hit = self._hit(e.x, e.y)
+        self.cv.configure(cursor="hand2" if hit in ("save", "reset") else
+                          "sb_h_double_arrow" if isinstance(hit, tuple) else "arrow")
+
+    def _set_from_x(self, key, x):
+        r = self._p["rows"][key]
+        self.set_mod(key, vis_mod_at(key, (x - r["tx0"]) / max(1, r["tx1"] - r["tx0"])))
+
+    def _press(self, e):
+        self.close_menu()
+        self.cv.focus_set()
+        hit = self._hit(e.x, e.y)
+        if isinstance(hit, tuple):
+            self._drag_key = hit[1]
+            self._set_from_x(hit[1], e.x)
+        elif hit == "save":
+            self.save_mods()
+        elif hit == "reset":
+            self.reset_mods()
+        if hit:
+            self._p_dirty = True
+            return "break"
+
+    def _drag(self, e):
+        if self._drag_key:
+            self._set_from_x(self._drag_key, e.x)
+
+    def _release(self, e):
+        if self._drag_key:
+            self._drag_key = None
+            self._p_dirty = True
+
+    def _double(self, e):
+        hit = self._hit(e.x, e.y)
+        if isinstance(hit, tuple):
+            self.set_mod(hit[1], VIS_MOD_DEFAULTS[hit[1]])
+        elif hit is None:
+            self.toggle_full()
+        return "break"
+
+    def _wheel(self, e, up):
+        hit = self._hit(e.x, e.y)
+        if not isinstance(hit, tuple):
+            return
+        key = hit[1]
+        v = self.mods()[key]
+        if VIS_MOD[key][5]:
+            v = v * (2 ** (0.125 if up else -0.125))
+        else:
+            v = v + (0.05 if up else -0.05)
+        self.set_mod(key, v)
+        return "break"
+
     # -- drawing -- #
     def _rebuild(self, force=False):
         w, h = self.cv.winfo_width(), self.cv.winfo_height()
@@ -6375,12 +7207,13 @@ class Visualizer:
             return
         self._size = (w, h)
         self.cv.delete("all")
-        self.vis = VISUALIZERS[self.index](self.cv, w, h)
+        self.vis = VISUALIZERS[self.index](self.cv, w, h, self.mods())
         self.title = [self.cv.create_text(18, 16, anchor="nw", font=(MONO, 16, "bold"),
                                           fill="#ffffff", text="", tags="title"),
                       self.cv.create_text(18, 44, anchor="nw", font=(MONO, 11),
                                           fill="#b8c4d8", text="", tags="title")]
-        self.name_lbl.configure(text=VISUALIZERS[self.index].name)
+        self._panel_build()
+        self.name_lbl.configure(text=self.vname)
 
     def _tick(self):
         self._job = self.cv.after(int(1000 / self.FPS), self._tick)
@@ -6394,6 +7227,7 @@ class Visualizer:
         dt, self._last = min(0.1, now - self._last), now
         e = self.app.engine
         self.data.update(e.vis_frames(), e.sr or 44100, dt)
+        self.vis.t += dt * self.vis.sp
         try:
             self.vis.draw(self.data)
         except tk.TclError:
@@ -6404,12 +7238,19 @@ class Visualizer:
             t = self.app.meta(self.app.current) if self.app.current else None
             song = f'{t["title"]}  ·  {t.get("track_artist") or t["artist"]}' if t else "Nothing playing"
             a = min(1.0, left)
-            self.cv.itemconfigure(self.title[0], text=VISUALIZERS[self.index].name,
+            self.cv.itemconfigure(self.title[0], text=self.vname,
                                   fill=_mix_hex("#000000", "#ffffff", a))
             self.cv.itemconfigure(self.title[1], text=song, fill=_mix_hex("#000000", "#b8c4d8", a))
             self.cv.tag_raise("title")
         elif self.title:
             self.cv.itemconfigure("title", text="")
+        # the modifiers panel: open while Edit is on
+        a = 1.0 if self.editing else 0.0
+        if a != self._p_alpha or self._p_dirty:
+            self._p_alpha, self._p_dirty = a, False
+            self._panel_draw(a)
+        elif a > 0:
+            self.cv.tag_raise("mods")
 
 
 # --------------------------------------------------------------------------- #
@@ -6488,7 +7329,9 @@ def render_fx(data, sr, fx, progress=None):
 class MiniPlayer:
     """The mini player: the song that is playing, previous / play-pause / next and
     the command box. Opening it hides the main window. "Full player" brings the
-    main window back; closing it with the window's X also pauses the music."""
+    main window back; closing it with its × also pauses the music. 3.5: it has no
+    window border (drag it by any empty spot), the song line scrolls when it is too
+    long, and the volume is a number like the effects."""
 
     def __init__(self, app):
         self.app = app
@@ -6503,8 +7346,13 @@ class MiniPlayer:
         except Exception:
             pass
         w.protocol("WM_DELETE_WINDOW", lambda: app.close_mini(pause=True))
+        self.offset, self._drag = None, None
+        if sys.platform == "win32":
+            w.after_idle(self._borderless)     # its frame window exists once it is shown
+        else:
+            self._borderless()
 
-        self.title_line = RichLine(w, size=11, width=54)
+        self.title_line = MarqueeLine(w, size=11, width=54)
         self.title_line.configure(pady=8)
         self.title_line.pack(fill="x")
 
@@ -6513,27 +7361,21 @@ class MiniPlayer:
         self.b_prev = self._button(bar, app.prev, icon="prev")
         self.b_play = self._button(bar, app.toggle_pause, icon="play")
         self.b_next = self._button(bar, app.next, icon="next")
+        self._button(bar, lambda: app.close_mini(pause=True), text="×", side="right")
         self._button(bar, lambda: app.close_mini(pause=False), text="Full player", side="right")
         self.b_pin = self._button(bar, lambda: self.set_pinned(not app.mini_pinned),
                                   text="On top", side="right")
 
-        # 3.4: volume (- / bar / +) and the song's effects as numbers; scroll a
-        # number to change it, double-click it to reset it
-        row2 = tk.Frame(w, bg=C["bg"], padx=10)
+        # 3.4: the song's effects as numbers; scroll a number to change it,
+        # double-click it to reset it. 3.5: the volume is one of them ("vol", scroll
+        # it; it has no reset)
+        row2 = tk.Frame(w, bg=C["bg"])
         row2.pack(fill="x", pady=(6, 0))
-        self._button(row2, lambda: app.set_volume(app.volume - 0.05), text="−")
-        vol = self.vol_line = RichLine(row2, size=9, width=19)
-        vol.pack(side="left", padx=(0, 5))
-        for i in range(10):
-            vol.tag_bind(f"v{i}", "<Button-1>", lambda e, i=i: app.set_volume((i + 1) / 10))
-        vol.bind("<MouseWheel>", lambda e: app.set_volume(app.volume + (0.05 if e.delta > 0 else -0.05)))
-        vol.bind("<Button-4>", lambda e: app.set_volume(app.volume + 0.05))
-        vol.bind("<Button-5>", lambda e: app.set_volume(app.volume - 0.05))
-        vol.configure(cursor="hand2")
-        self._button(row2, lambda: app.set_volume(app.volume + 0.05), text="+")
         self._hot, self._hot_job = None, None
-        fx = self.fx_line = RichLine(row2, size=9, width=44)
-        fx.pack(side="left", padx=(8, 0))
+        fx = self.fx_line = RichLine(row2, size=9, width=60)
+        fx.pack(side="left")
+        fx.tag_bind("m_vol", "<Enter>", lambda e: fx.configure(cursor="sb_v_double_arrow"))
+        fx.tag_bind("m_vol", "<Leave>", lambda e: fx.configure(cursor="arrow"))
         fx.bind("<MouseWheel>", lambda e: self._fx_wheel(e, e.delta > 0))
         fx.bind("<Button-4>", lambda e: self._fx_wheel(e, True))
         fx.bind("<Button-5>", lambda e: self._fx_wheel(e, False))
@@ -6561,6 +7403,12 @@ class MiniPlayer:
         self.note_line.configure(pady=4)
         self.note_line.pack(fill="x")
         self.note_line.set([("type a song or a /command and press enter", "faint")])
+
+        # 3.5: no title bar, so dragging the window anywhere but a button or the
+        # command box moves it (a Toplevel's bindings see its children's events)
+        w.bind("<ButtonPress-1>", self._drag_start, add="+")
+        w.bind("<B1-Motion>", self._drag_move, add="+")
+        w.bind("<ButtonRelease-1>", self._drag_end, add="+")
 
         def key(seq, fn):
             w.bind(seq, lambda e: None if isinstance(e.widget, tk.Entry) else (fn(), "break")[1])
@@ -6593,6 +7441,79 @@ class MiniPlayer:
             self._icons[kind] = make_icon(kind, C["fg"], C["btn"])
         return self._icons[kind]
 
+    def _borderless(self):
+        """3.5: no title bar or border. The window stays a normal one (taskbar entry,
+        keyboard focus, "On top"): on X11 it asks the window manager for no
+        decorations (_MOTIF_WM_HINTS, which KWin and others honour), on Windows its
+        caption and frame styles are taken off. Called before the window is shown."""
+        w = self.win
+        try:
+            w.update_idletasks()
+            if sys.platform == "win32":
+                import ctypes
+                u32 = ctypes.windll.user32
+                hwnd = int(w.wm_frame(), 16)
+                get = getattr(u32, "GetWindowLongPtrW", u32.GetWindowLongW)
+                put = getattr(u32, "SetWindowLongPtrW", u32.SetWindowLongW)
+                get.restype = put.restype = ctypes.c_ssize_t
+                get.argtypes = [ctypes.c_void_p, ctypes.c_int]
+                put.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
+                style = get(hwnd, -16)                          # GWL_STYLE
+                put(hwnd, -16, style & ~(0x00C00000 | 0x00040000))  # WS_CAPTION, WS_THICKFRAME
+                u32.SetWindowPos(ctypes.c_void_p(hwnd), None, 0, 0, 0, 0,
+                                 0x0001 | 0x0002 | 0x0004 | 0x0020)  # no size/move/zorder, framechanged
+                return
+            if w.tk.call("tk", "windowingsystem") != "x11":
+                raise RuntimeError("not X11")
+            import ctypes
+            import ctypes.util
+            x11 = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
+            x11.XOpenDisplay.restype = ctypes.c_void_p
+            x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+            x11.XInternAtom.restype = ctypes.c_ulong
+            x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+            x11.XChangeProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
+                                            ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+                                            ctypes.c_void_p, ctypes.c_int]
+            x11.XFlush.argtypes = x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+            d = x11.XOpenDisplay(w.winfo_screen().encode())
+            if not d:
+                raise RuntimeError("no X display")
+            try:
+                atom = x11.XInternAtom(d, b"_MOTIF_WM_HINTS", 0)
+                hints = (ctypes.c_long * 5)(2, 0, 0, 0, 0)      # flags: decorations; none
+                x11.XChangeProperty(d, int(w.wm_frame(), 16), atom, atom, 32, 0, hints, 5)
+                x11.XFlush(d)
+            finally:
+                x11.XCloseDisplay(d)
+        except Exception:
+            try:                    # last resort: an undecorated window the WM leaves alone
+                w.overrideredirect(True)
+            except tk.TclError:
+                pass
+
+    def _drag_start(self, e):
+        if isinstance(e.widget, (tk.Button, tk.Entry)):
+            self._drag = None
+            return
+        g = self.win.wm_geometry()
+        try:
+            gx, gy = (int(v) for v in re.findall(r"[+-](-?\d+)", g)[:2])
+        except ValueError:
+            return
+        off = self.offset or (0, 0)          # what the WM adds to a requested position
+        self._drag = (e.x_root, e.y_root, gx - off[0], gy - off[1])
+
+    def _drag_move(self, e):
+        if self._drag:
+            x0, y0, gx, gy = self._drag
+            self.win.geometry(f"+{gx + e.x_root - x0}+{gy + e.y_root - y0}")
+
+    def _drag_end(self, e):
+        if self._drag:
+            self._drag = None
+            self.app._mini_moved(self)
+
     def _type(self, text):
         self.entry.focus_set()
         self.entry.delete(0, "end")
@@ -6616,7 +7537,7 @@ class MiniPlayer:
 
     def sync(self, parts):
         """Follow the player: the now-playing line and the play/pause icon."""
-        self.title_line.set(parts)
+        self.title_line.set(parts, key=self.app.current)
         e = self.app.engine
         kind = "pause" if e.playing and not e.paused else "play"
         if kind != self._kind:
@@ -6626,6 +7547,10 @@ class MiniPlayer:
     def _fx_wheel(self, e, up):
         tags = self.fx_line.tag_names(f"@{e.x},{e.y}")
         a, d = self.app, 1 if up else -1
+        if "m_vol" in tags:
+            a.set_volume(a.volume + 0.05 * d)
+            self._flash("m_vol")
+            return "break"
         for key in FX_KEYS:
             if "m_" + key in tags:
                 a.set_fx(key, getattr(a, key) + FX[key][6] * d)
@@ -6647,13 +7572,10 @@ class MiniPlayer:
 
     def fx_sync(self):
         a = self.app
-        k = max(0, min(10, round(a.volume * 10)))
-        vparts = [("vol ", "dim")]
-        for i in range(10):
-            vparts.append(("█" if i < k else "░", ("pink" if i < k else "faint") + f" v{i}"))
-        vparts.append((f" {round(a.volume * 100)}%", "pink"))
-        self.vol_line.set(vparts)
-        parts = []
+        hot = self._hot == "m_vol"
+        parts = [("vol ", ("claude_hi" if hot else "dim") + " m_vol"),
+                 (f"{round(a.volume * 100)}", ("claude_hi bold" if hot else "pink") + " m_vol"),
+                 ("  ", "m_vol")]
         for key in FX_KEYS:
             if not a.fx_shown.get(key, True):
                 continue
@@ -6733,6 +7655,15 @@ class Muzak(tk.Tk):
         self.render_job = None          # (title, fraction) while a song is being rendered
         self.vis_index = int(s.get("visualizer", 0)) if str(s.get("visualizer", 0)).isdigit() else 0
         self.visualizer = None
+        # 3.5: saved visualizer modifiers, {visualizer name: {speed, density, variance}}
+        self.vis_mods = {}
+        vm = s.get("vis_mods")
+        for vname, vals in (vm.items() if isinstance(vm, dict) else ()):
+            if isinstance(vals, dict):
+                clean = {k: vis_mod_clamp(k, vals[k]) for k in VIS_MOD_KEYS
+                         if isinstance(vals.get(k), (int, float)) and not isinstance(vals.get(k), bool)}
+                if clean:
+                    self.vis_mods[str(vname)] = clean
         self.update_job = None          # (text, fraction) while an update downloads
         self.presets = load_json(PRESETS_FILE, {})
         if not isinstance(self.presets, dict):
@@ -9239,44 +10170,135 @@ class Muzak(tk.Tk):
         upd = tk.Frame(ov.inner, bg=C["panel"])
         upd.pack(fill="x", pady=(14, 0))
         heading(upd, "Updates", "panel", size=10).pack(anchor="w")
+        self.flat_button(upd, "Changelog", self.show_changelog, "claude_hi", size=9).pack(
+            anchor="w", pady=(4, 0))
         tk.Label(upd, text=f"Muzakk Player {__version__}  ·  new versions come from\n{UPDATE_REPO_URL}",
                  font=(MONO, 9), fg=C["dim"], bg=C["panel"], justify="left").pack(anchor="w", pady=(2, 6))
 
+        # 3.5: the answer shows here, in the settings, which stay open (the console
+        # still logs it too); a new version can be installed from here
+        acts = tk.Frame(upd, bg=C["panel"])
+        acts.pack(anchor="w", fill="x")
+        answer = tk.Label(upd, text="", font=(MONO, 10), fg=C["dim"], bg=C["panel"],
+                          justify="left", wraplength=520)
+        answer.pack(anchor="w", pady=(6, 0))
+        state = {"install": None}
+
+        def report(kind, text, install=None):
+            try:
+                if not answer.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            answer.configure(text=text, fg=C[{"ok": "green", "new": "yellow",
+                                              "busy": "dim"}.get(kind, "red")])
+            if install and state["install"] is None:
+                def go():
+                    ov.close()
+                    install()
+                state["install"] = self.flat_button(acts, "Update now", go, "yellow", size=9)
+                state["install"].pack(side="left", padx=(8, 0))
+
         def check():
-            ov.close()
-            self.check_update()
-        self.flat_button(upd, "Check for updates", check, "green", size=9).pack(anchor="w")
+            report("busy", "Checking for updates…")
+            self.check_update(report)
+        self.flat_button(acts, "Check for updates", check, "green", size=9).pack(side="left")
         ov.buttons([("Close", ov.close, "claude_hi")])
         ov.keys["<Return>"] = ov.close
         ov.run()
 
-    def check_update(self):
-        """Ask GitHub for the newest release; offer to download and install it."""
+    def show_changelog(self):
+        """3.5: what changed in each version (assets/CHANGELOG.md, shipped with the
+        app), in a scrollable panel over the settings."""
+        try:
+            text = (RES_DIR / "assets" / "CHANGELOG.md").read_text(encoding="utf-8")
+        except OSError:
+            text = f"# Changelog\n\nThe changelog is missing from this install.\nSee {UPDATE_REPO_URL}/releases"
+        ov = Overlay(self, "Changelog")
+        frame = tk.Frame(ov.inner, bg=C["bg"], highlightthickness=1, highlightbackground=C["line"])
+        frame.pack(fill="both", expand=True)
+        lines = max(8, min(24, (self.winfo_height() - 230) // max(1, tkfont.Font(
+            font=(MONO, 10)).metrics("linespace") + 2)))      # fits the window
+        tx = tk.Text(frame, width=78, height=lines, wrap="word", bd=0, padx=12, pady=10,
+                     bg=C["bg"], fg=C["fg"], font=(MONO, 10), highlightthickness=0,
+                     cursor="arrow", spacing1=1, spacing3=1, takefocus=0)
+        sb = ttk.Scrollbar(frame, orient="vertical", command=tx.yview)
+        tx.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        tx.pack(side="left", fill="both", expand=True)
+        tx.tag_configure("h1", font=(MONO, 13, "bold"), foreground=C["claude_hi"], spacing3=6)
+        tx.tag_configure("h2", font=(MONO, 11, "bold"), foreground=C["green"], spacing1=10,
+                         spacing3=3)
+        tx.tag_configure("dot", foreground=C["claude"])
+        tx.tag_configure("item", lmargin1=0, lmargin2=tkfont.Font(font=(MONO, 10)).measure("  • "))
+        for line in text.splitlines():
+            if line.startswith("## "):
+                tx.insert("end", line[3:] + "\n", "h2")
+            elif line.startswith("# "):
+                tx.insert("end", line[2:] + "\n", "h1")
+            elif line.lstrip().startswith(("- ", "* ")):
+                tx.insert("end", "  • ", ("dot", "item"))
+                tx.insert("end", line.lstrip()[2:] + "\n", "item")
+            elif line.strip():
+                tx.insert("end", line + "\n")
+        tx.configure(state="disabled")
+        ov.buttons([("Close", ov.close, "claude_hi")])
+        ov.keys["<Return>"] = ov.close
+        for seq, d in (("<Up>", -1), ("<Down>", 1), ("<Prior>", -10), ("<Next>", 10)):
+            ov.keys[seq] = lambda d=d: tx.yview_scroll(d, "units")
+        ov.run()
+
+    def check_update(self, report=None):
+        """Ask GitHub for the newest release; offer to download and install it.
+        report(kind, text, install=None) (3.5, the settings) also gets the answer:
+        kind is "ok", "new" or "error"; install() starts the update."""
         if self.update_job:
+            if report:
+                report("error", "An update is already downloading.")
             return self.err("An update is already downloading.")
         self.say([("✻ ", "sym claude"), ("Checking for updates…", "dim")])
-        self.bg(latest_release, self._update_found)
+        self.bg(latest_release, lambda rel, e: self._update_found(rel, e, report))
 
-    def _update_found(self, rel, e):
+    def _update_found(self, rel, e, report=None):
+        in_settings = report is not None
+        report = report or (lambda *a, **k: None)
         if e:
+            report("error", f"Could not check for updates: {e}")
             return self.err(f"Could not check for updates: {e}")
         if not rel or not rel.get("version"):
+            report("error", "No published version was found on GitHub.")
             return self.err("No published version was found on GitHub.")
         new, cur = rel["version"], __version__
         if version_tuple(new) <= version_tuple(cur):
+            report("ok", f"Up to date · Muzakk Player {cur} is the newest version")
             return self.ok(("Up to date  ", "green"),
                            (f"Muzakk Player {cur} is the newest version", "dim"))
         asset = rel.get("asset")
         if not asset:
+            where = rel.get("page") or UPDATE_REPO_URL
+            plat = "Windows" if sys.platform == "win32" else "Linux"
+            report("new", f"New version found: {new} (you have {cur})\n"
+                          f"There is no {plat} download in it yet: {where}")
             self.ok(("Muzakk ", "dim"), (new, "yellow bold"), (" is out", "dim"))
-            self.sub(f"There is no {'Windows' if sys.platform == 'win32' else 'Linux'} "
-                     f"download in it yet: {rel.get('page') or UPDATE_REPO_URL}", "faint")
+            self.sub(f"There is no {plat} download in it yet: {where}", "faint")
             return
+        self.ok(("New version found  ", "yellow"), (new, "yellow bold"),
+                (f"  (you have {cur})", "dim"))
+        size = f"{asset['name']} ({asset['size'] / 1048576:.0f} MB)"
+        if in_settings:                 # the settings show it, with their Update now button
+            return report("new", f"New version found: {new} (you have {cur})\n"
+                                 f"Update now downloads {size} and installs it.",
+                          install=lambda: self._install_update(new, asset))
         if not self.ask_yes_no("Update available",
                                f"Muzakk Player {new} is available (you have {cur}).\n\n"
-                               f"Download {asset['name']} ({asset['size'] / 1048576:.0f} MB) "
-                               "and install it now?", yes="Update", no="Later"):
+                               f"Download {size} and install it now?",
+                               yes="Update", no="Later"):
             return
+        self._install_update(new, asset)
+
+    def _install_update(self, new, asset):
+        if self.update_job:
+            return self.err("An update is already downloading.")
         target = Path(tempfile.gettempdir()) / asset["name"]
         self.update_job = (f"updating to {new}", 0.0)
         self._update_header()
@@ -10513,6 +11535,7 @@ class Muzak(tk.Tk):
                                   "font_sizes": self.font_sizes,
                                   "fx_controls": self.fx_shown,
                                   "visualizer": self.vis_index,
+                                  "vis_mods": self.vis_mods,
                                   "experimental": {"bpmmatch": self.exp["bpmmatch"],
                                                    "flow": self.exp["flow"]}})
 
